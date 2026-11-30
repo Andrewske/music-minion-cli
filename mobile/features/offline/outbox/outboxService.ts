@@ -83,6 +83,8 @@ export interface OutboxService {
   readonly reload: () => Promise<void>;
   /** Snapshot writers ack applied-journal records once their file shows them. */
   readonly ackApplied: (ids: readonly string[]) => Promise<void>;
+  /** A fresh snapshot of `entityKey` (read at `readMark`) restores coverage the journal cap dropped. */
+  readonly clearCoverage: (serverId: string, entityKey: string, readMark: number) => Promise<void>;
 }
 
 export interface OutboxServiceDeps {
@@ -177,6 +179,10 @@ export const createOutboxService = (deps: OutboxServiceDeps): OutboxService => {
     ackApplied: async (ids) => {
       if (ids.length === 0) return;
       await ctx.deps.drainer.ackApplied(ids);
+      await reload(ctx);
+    },
+    clearCoverage: async (serverId, entityKey, readMark) => {
+      await ctx.deps.drainer.clearCoverage(serverId, entityKey, readMark);
       await reload(ctx);
     },
   };

@@ -1,6 +1,8 @@
 import {
   ackApplied,
   appendEntry,
+  appliedMark,
+  clearCoverage,
   applyServerResults,
   compact,
   discardEntry,
@@ -78,16 +80,25 @@ export interface Drainer {
   readonly discard: (id: string) => Promise<DiscardResult>;
   /** Drop applied-journal records a snapshot has incorporated. */
   readonly ackApplied: (ids: readonly string[]) => Promise<void>;
+  /** The durable applied counter, read behind pending writes: capture it before a snapshot request. */
+  readonly appliedMark: () => Promise<number>;
+  /** A snapshot of `entityKey` read at `readMark` replaces records the journal cap dropped. */
+  readonly clearCoverage: (serverId: string, entityKey: string, readMark: number) => Promise<void>;
   /** Read-only: never rewrites the file. */
   readonly getLog: () => Promise<OutboxLog>;
 }
 
+/** Backoff belongs to the server that failed: a different validated server starts fresh. */
 interface BackoffState {
+  readonly serverId: string | null;
   readonly failures: number;
   readonly retryAtMs: number;
 }
 
-const NO_BACKOFF: BackoffState = { failures: 0, retryAtMs: 0 };
+const NO_BACKOFF: BackoffState = { serverId: null, failures: 0, retryAtMs: 0 };
+
+const backoffFor = (state: BackoffState, serverId: string): BackoffState =>
+  state.serverId === serverId ? state : { ...NO_BACKOFF, serverId };
 
 export const backoffDelayMs = (failures: number, baseMs: number, maxMs: number): number =>
   Math.min(maxMs, baseMs * 2 ** Math.max(0, failures - 1));
@@ -194,21 +205,21 @@ const sendBatch = async (rt: Runtime, target: DrainTarget): Promise<BatchOutcome
   }
 };
 
-const bumpBackoff = (rt: Runtime): Date => {
-  const failures = rt.cell.backoff.failures + 1;
+const bumpBackoff = (rt: Runtime, serverId: string): Date => {
+  const failures = backoffFor(rt.cell.backoff, serverId).failures + 1;
   const retryAtMs = rt.deps.now().getTime() + backoffDelayMs(failures, rt.baseMs, rt.maxMs);
-  rt.cell.backoff = { failures, retryAtMs };
+  rt.cell.backoff = { serverId, failures, retryAtMs };
   return new Date(retryAtMs);
 };
 
-const enterBackoff = (rt: Runtime, sent: number, error: string): DrainResult =>
-  ({ status: 'backoff', retryAt: bumpBackoff(rt), sent, error });
+const enterBackoff = (rt: Runtime, serverId: string, sent: number, error: string): DrainResult =>
+  ({ status: 'backoff', retryAt: bumpBackoff(rt, serverId), sent, error });
 
-const mismatchResult = (rt: Runtime, sent: number, error: ServerMismatchError): DrainResult => ({
+const mismatchResult = (rt: Runtime, serverId: string, sent: number, error: ServerMismatchError): DrainResult => ({
   status: 'server_mismatch',
   expectedServerId: error.expectedServerId,
   serverId: error.actualServerId,
-  retryAt: bumpBackoff(rt),
+  retryAt: bumpBackoff(rt, serverId),
   sent,
 });
 
@@ -217,19 +228,19 @@ const runDrain = async (rt: Runtime, target: DrainTarget): Promise<DrainResult> 
   let sent = 0;
   for (;;) {
     const outcome = await sendBatch(rt, target);
-    if (outcome.kind === 'mismatch') return mismatchResult(rt, sent, outcome.error);
-    if (outcome.kind === 'error') return enterBackoff(rt, sent, outcome.error);
+    if (outcome.kind === 'mismatch') return mismatchResult(rt, target.serverId, sent, outcome.error);
+    if (outcome.kind === 'error') return enterBackoff(rt, target.serverId, sent, outcome.error);
     if (outcome.kind === 'empty') break;
     sent += outcome.sent;
   }
-  rt.cell.backoff = NO_BACKOFF;
+  rt.cell.backoff = { ...NO_BACKOFF, serverId: target.serverId };
   return { status: 'drained', sent };
 };
 
 const startDrain = (rt: Runtime, force: boolean): Promise<DrainResult> => {
   const target = rt.deps.getTarget();
   if (target === null) return Promise.resolve({ status: 'offline' });
-  const { retryAtMs } = rt.cell.backoff;
+  const { retryAtMs } = backoffFor(rt.cell.backoff, target.serverId);
   if (!force && rt.deps.now().getTime() < retryAtMs) {
     return Promise.resolve({ status: 'backoff', retryAt: new Date(retryAtMs), sent: 0 });
   }
@@ -304,5 +315,8 @@ export const createDrainer = (deps: DrainerDeps): Drainer => {
     discard: (id) => discard(rt, id),
     ackApplied: (ids) => rt.withLog((log) => ({ log: ackApplied(log, ids), value: undefined })),
     getLog: () => rt.readLog(),
+    appliedMark: async () => appliedMark(await rt.readLog()),
+    clearCoverage: (serverId, entityKey, readMark) =>
+      rt.withLog((log) => ({ log: clearCoverage(log, serverId, entityKey, readMark), value: undefined })),
   };
 };

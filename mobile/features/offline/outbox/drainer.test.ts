@@ -396,3 +396,34 @@ describe('applied journal (drainer)', () => {
     expect(h.storage.current().applied ?? []).toEqual([]);
   });
 });
+
+describe('round 3: backoff per server, applied mark, coverage', () => {
+  it('a backoff earned on one server does not hold back a newly validated server', async () => {
+    const failing = vi.fn(async (): Promise<CommandResult[]> => { throw new Error('down'); });
+    const okSend = vi.fn(applyAll);
+    const target = { current: { serverId: 'srv', send: failing as DrainTarget['send'] } };
+    const h2 = harness({ getTarget: () => target.current, getKnownServerId: () => target.current.serverId });
+    const d2 = createDrainer(h2.deps);
+    await d2.enqueue(assign('a'));
+    expect((await d2.drain()).status).toBe('backoff');
+    target.current = { serverId: 'srv-b', send: okSend };
+    await d2.enqueue(assign('b'));
+    expect(await d2.drain()).toEqual({ status: 'drained', sent: 1 });
+    // Coming back to the first server starts fresh too (no stale window from before the switch).
+    target.current = { serverId: 'srv', send: failing };
+    expect((await d2.drain()).status).toBe('backoff');
+  });
+
+  it('appliedMark reads the durable applied counter; clearCoverage persists', async () => {
+    const h = harness();
+    const drainer = createDrainer(h.deps);
+    expect(await drainer.appliedMark()).toBe(0);
+    await drainer.enqueue(assign('a'));
+    await drainer.drain();
+    expect(await drainer.appliedMark()).toBe(1);
+    const lost = { ...h.storage.current(), coverageLost: [{ serverId: 'srv', entityKey: 'bucket:a', lostAtMark: 1 }] };
+    await h.storage.save(lost);
+    await drainer.clearCoverage('srv', 'bucket:a', 1);
+    expect(h.storage.current().coverageLost).toEqual([]);
+  });
+});

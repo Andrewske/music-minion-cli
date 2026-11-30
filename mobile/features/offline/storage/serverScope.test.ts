@@ -56,7 +56,7 @@ describe('migrateLegacy', () => {
 
   it('does not delete the legacy file when the copy does not read back the same', async () => {
     const fs = memFiles({ 'index.json': legacyIndex, 'file-a.json': { v: 'a' }, 'file-b.json': { v: 'b' } });
-    const lossy: RawFiles = { ...fs, writeFile: async (name, value) => fs.files.set(name, name.includes('file-a') ? { v: 'torn' } : value) };
+    const lossy: RawFiles = { ...fs, writeFile: async (name, value) => { fs.files.set(name, name.includes('file-a') ? { v: 'torn' } : value); } };
     await migrateLegacy(lossy, SPEC);
     expect(fs.files.get('file-a.json')).toEqual({ v: 'a' });
     expect(fs.files.has('index.json')).toBe(true);
