@@ -23,6 +23,12 @@ function setupPlayer(): void {
   try {
     TrackPlayer.setupPlayer({
       contentType: 'music',
+      // RNTP 5.1+ defaults this to true: ICY/ID3 stream tags overwrite the
+      // media item's title/artist on the lockscreen. Our DB metadata is the
+      // cleaned source of truth, so keep 5.0's behaviour.
+      autoUpdateMetadataFromStream: false,
+      // cacheMaxSizeBytes stays unset: when set, 5.13 routes every non-live
+      // item (local files included) through CacheDataSource.
     });
     TrackPlayer.setCommands({
       capabilities: [

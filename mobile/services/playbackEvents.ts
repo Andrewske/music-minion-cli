@@ -5,8 +5,9 @@
  * WHY ONE MODULE (dedupe decision): RNTP's Android layer delivers each event
  * to EXACTLY ONE JS path — the foreground NativeEventEmitter when the app
  * process is foregrounded, or the 'TrackPlayerServiceBridge' headless task
- * when backgrounded (see @rntp/player android ReactApplicationContextExt.kt:
- * emitEvent() branches on isAppOnForeground()). So neither path can be
+ * when backgrounded (see @rntp/player android EventBroker.kt: a registered
+ * background handler receives every event while the app is backgrounded).
+ * So neither path can be
  * dropped: the foreground listener never fires while backgrounded and vice
  * versa. Both entry points (usePlaybackEngine's listeners and the background handler
  * in services/playback.ts) therefore delegate HERE, so end/error logic exists
@@ -106,15 +107,14 @@ function scheduleSkip(erroredTrackId: number | null): void {
   }, SKIP_DELAY_MS);
 }
 
-function handleEnded(now: number): void {
-  if (now - lastEndedHandledAt < DEDUPE_WINDOW_MS) return;
+function handleEnded(now: number): Promise<void> {
+  if (now - lastEndedHandledAt < DEDUPE_WINDOW_MS) return Promise.resolve();
   lastEndedHandledAt = now;
 
   const store = usePlayerStore.getState();
   // Comparison mode drives its own A/B switching
-  if (store.currentContext?.type !== 'comparison') {
-    store.next();
-  }
+  if (store.currentContext?.type === 'comparison') return Promise.resolve();
+  return store.next();
 }
 
 /**
@@ -128,14 +128,14 @@ function isDuplicateError(now: number): boolean {
   return now - lastErrorHandledAt < DEDUPE_WINDOW_MS && lastErrorHandledAt > retryIssuedAt;
 }
 
-function handleError(now: number): void {
-  if (isDuplicateError(now)) return;
+function handleError(now: number): Promise<void> {
+  if (isDuplicateError(now)) return Promise.resolve();
   lastErrorHandledAt = now;
 
   // Capture the errored track id NOW — a server prune may advance
   // currentTrack while the reauth probe is in flight.
   const trackId = usePlayerStore.getState().currentTrack?.id ?? null;
-  void resolvePlaybackError(trackId, now);
+  return resolvePlaybackError(trackId, now);
 }
 
 /**
@@ -179,24 +179,27 @@ function applyErrorPolicy(trackId: number | null, now: number): void {
  * Process one RNTP event. Safe to call from BOTH the foreground listeners and
  * the background headless handler — timestamp guards make it idempotent per
  * physical event.
+ *
+ * Returns the advance / error-resolution work so the background handler can
+ * await it: RNTP 5.12+ holds a wakelock (up to 5s) only while the returned
+ * promise is pending; discarded work can freeze until the app is reopened.
+ * Never rejects (store.next() and the probe swallow their own errors).
  */
-export function handlePlaybackEvent(event: BackgroundEvent): void {
+export function handlePlaybackEvent(event: BackgroundEvent): Promise<void> {
   switch (event.type) {
     case Event.PlaybackStateChanged: {
       if (event.state === PlaybackState.Ready) {
         // Successful load — sliding error window self-recovers (web: canplay)
         errorWindow = clearErrorWindow();
       } else if (event.state === PlaybackState.Ended) {
-        handleEnded(Date.now());
+        return handleEnded(Date.now());
       }
-      break;
+      return Promise.resolve();
     }
-    case Event.PlaybackError: {
-      handleError(Date.now());
-      break;
-    }
+    case Event.PlaybackError:
+      return handleError(Date.now());
     default:
-      break;
+      return Promise.resolve();
   }
 }
 
@@ -209,14 +212,16 @@ export function registerForegroundPlaybackListeners(): void {
   if (foregroundListenersRegistered) return;
   foregroundListenersRegistered = true;
 
-  TrackPlayer.addEventListener(Event.PlaybackStateChanged, (event) => {
-    handlePlaybackEvent({ type: Event.PlaybackStateChanged, state: event.state });
-  });
-  TrackPlayer.addEventListener(Event.PlaybackError, (event) => {
+  // Listeners return the work promise (RNTP 5.12+ awaits it while backgrounded
+  // when no background handler is registered; ignored in the foreground).
+  TrackPlayer.addEventListener(Event.PlaybackStateChanged, (event) =>
+    handlePlaybackEvent({ type: Event.PlaybackStateChanged, state: event.state })
+  );
+  TrackPlayer.addEventListener(Event.PlaybackError, (event) =>
     handlePlaybackEvent({
       type: Event.PlaybackError,
       code: event.code,
       message: event.message,
-    });
-  });
+    })
+  );
 }

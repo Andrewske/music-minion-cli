@@ -79,3 +79,39 @@ describe('handlePlaybackEvent error path', () => {
     expect(setPlaybackError).not.toHaveBeenCalled();
   });
 });
+
+describe('handlePlaybackEvent ended path (background handler contract)', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    next.mockReset();
+  });
+
+  it('returns the advance promise so the headless handler can await it', async () => {
+    let finishAdvance: () => void = () => undefined;
+    next.mockReturnValue(new Promise<void>((resolve) => (finishAdvance = resolve)));
+    const { handlePlaybackEvent } = await import('./playbackEvents');
+
+    // RNTP 5.13 normalizes headless data to { type, ...payload }
+    const work = handlePlaybackEvent({ type: 'state', state: 'ended' } as never);
+    let settled = false;
+    void work.then(() => (settled = true));
+    await Promise.resolve();
+
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(settled).toBe(false);
+    finishAdvance();
+    await work;
+    expect(settled).toBe(true);
+  });
+
+  it('dedupes a second Ended delivery without advancing twice', async () => {
+    next.mockResolvedValue(undefined);
+    const { handlePlaybackEvent } = await import('./playbackEvents');
+    const ended = { type: 'state', state: 'ended' } as never;
+
+    await handlePlaybackEvent(ended);
+    await handlePlaybackEvent(ended);
+
+    expect(next).toHaveBeenCalledTimes(1);
+  });
+});
