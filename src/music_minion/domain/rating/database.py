@@ -6,12 +6,13 @@ All operations use connection context managers and single transactions.
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional, TypedDict
+from typing import NamedTuple, Optional, TypedDict
 
 from loguru import logger
 
 from music_minion.core.database import get_db_connection
 from music_minion.domain.playlists.crud import get_playlist_track_count
+from music_minion.domain.rating.elo import rate_pair
 
 
 @dataclass
@@ -54,27 +55,19 @@ class RatingCoverageFilters(TypedDict, total=False):
 # Playlist-specific rating functions
 
 
+def read_playlist_rating(conn, track_id: int, playlist_id: int) -> float:
+    """A track's playlist rating on `conn` (1500.0 if it has no rating row)."""
+    row = conn.execute(
+        "SELECT rating FROM playlist_elo_ratings WHERE track_id = ? AND playlist_id = ?",
+        (track_id, playlist_id),
+    ).fetchone()
+    return row["rating"] if row else 1500.0
+
+
 def get_playlist_elo_rating(track_id: int, playlist_id: int) -> float:
-    """Get playlist-specific ELO rating for a track.
-
-    Args:
-        track_id: Track ID
-        playlist_id: Playlist ID
-
-    Returns:
-        Current ELO rating (1500.0 if no rating exists)
-    """
+    """Get playlist-specific ELO rating for a track (1500.0 if none exists)."""
     with get_db_connection() as conn:
-        cursor = conn.execute(
-            """
-            SELECT rating
-            FROM playlist_elo_ratings
-            WHERE track_id = ? AND playlist_id = ?
-            """,
-            (track_id, playlist_id),
-        )
-        row = cursor.fetchone()
-        return row["rating"] if row else 1500.0
+        return read_playlist_rating(conn, track_id, playlist_id)
 
 
 def get_or_create_playlist_rating(track_id: int, playlist_id: int) -> EloRating:
@@ -199,6 +192,59 @@ def _update_playlist_rating(
     )
 
 
+class ComparisonRatings(NamedTuple):
+    """Ratings around one comparison, by (track_a, track_b) as the caller passed them."""
+
+    track_a_before: float
+    track_b_before: float
+    track_a_after: float
+    track_b_after: float
+
+
+class RecordedComparison(NamedTuple):
+    comparison_id: int
+    track_a_rating: float
+    track_b_rating: float
+    rating_delta: float
+
+
+def insert_playlist_comparison(
+    conn,
+    playlist_id: int,
+    track_a_id: int,
+    track_b_id: int,
+    winner_id: int,
+    ratings: ComparisonRatings,
+    session_id: str = "",
+    compared_at: str | None = None,
+) -> int:
+    """Write one comparison + both rating rows on `conn`; caller commits.
+
+    Ids are stored with track_a_id < track_b_id; winner_id is not positional.
+    `compared_at` ('YYYY-MM-DD HH:MM:SS' UTC) defaults to now.
+    """
+    if track_a_id > track_b_id:
+        track_a_id, track_b_id = track_b_id, track_a_id
+        ratings = ComparisonRatings(
+            ratings.track_b_before, ratings.track_a_before,
+            ratings.track_b_after, ratings.track_a_after,
+        )
+    cursor = conn.execute(
+        """
+        INSERT INTO playlist_comparison_history (
+            playlist_id, track_a_id, track_b_id, winner_id,
+            track_a_playlist_rating_before, track_b_playlist_rating_before,
+            track_a_playlist_rating_after, track_b_playlist_rating_after,
+            session_id, timestamp
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
+        """,
+        (playlist_id, track_a_id, track_b_id, winner_id, *ratings, session_id, compared_at),
+    )
+    _update_playlist_rating(conn, track_a_id, playlist_id, ratings.track_a_after, winner_id == track_a_id)
+    _update_playlist_rating(conn, track_b_id, playlist_id, ratings.track_b_after, winner_id == track_b_id)
+    return cursor.lastrowid
+
+
 def record_playlist_comparison(
     playlist_id: int,
     track_a_id: int,
@@ -216,57 +262,57 @@ def record_playlist_comparison(
     ratings. No propagation to other playlists — the global comparison graph
     handles cross-playlist visibility via get_contextual_track_stats().
     """
-    # Ensure track_a_id < track_b_id for constraint compliance.
-    # winner_id stays unchanged — it's a reference to the actual winner,
-    # not positional. The swap only affects which ratings go in which columns.
-    if track_a_id > track_b_id:
-        track_a_id, track_b_id = track_b_id, track_a_id
-        track_a_rating_before, track_b_rating_before = (
-            track_b_rating_before,
-            track_a_rating_before,
-        )
-        track_a_rating_after, track_b_rating_after = (
-            track_b_rating_after,
-            track_a_rating_after,
-        )
-
+    ratings = ComparisonRatings(
+        track_a_rating_before, track_b_rating_before,
+        track_a_rating_after, track_b_rating_after,
+    )
     with get_db_connection() as conn:
         try:
-            cursor = conn.execute(
-                """
-                INSERT INTO playlist_comparison_history (
-                    playlist_id, track_a_id, track_b_id, winner_id,
-                    track_a_playlist_rating_before, track_b_playlist_rating_before,
-                    track_a_playlist_rating_after, track_b_playlist_rating_after,
-                    track_a_global_rating_before, track_a_global_rating_after,
-                    track_b_global_rating_before, track_b_global_rating_after,
-                    session_id, timestamp
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-                """,
-                (
-                    playlist_id,
-                    track_a_id,
-                    track_b_id,
-                    winner_id,
-                    track_a_rating_before,
-                    track_b_rating_before,
-                    track_a_rating_after,
-                    track_b_rating_after,
-                    None, None, None, None,  # No separate global ratings
-                    session_id,
-                ),
+            comparison_id = insert_playlist_comparison(
+                conn, playlist_id, track_a_id, track_b_id, winner_id, ratings, session_id
             )
-
-            _update_playlist_rating(conn, track_a_id, playlist_id, track_a_rating_after, winner_id == track_a_id)
-            _update_playlist_rating(conn, track_b_id, playlist_id, track_b_rating_after, winner_id == track_b_id)
-
             conn.commit()
-            return cursor.lastrowid
-
+            return comparison_id
         except Exception:
             logger.exception("Failed to record playlist comparison")
             conn.rollback()
             raise
+
+
+def record_rated_comparison(
+    conn,
+    playlist_id: int,
+    track_a_id: int,
+    track_b_id: int,
+    winner_id: int,
+    compared_at: str | None = None,
+) -> RecordedComparison:
+    """Rate one comparison from the ratings stored now, and write it; caller commits."""
+    a_before = read_playlist_rating(conn, track_a_id, playlist_id)
+    b_before = read_playlist_rating(conn, track_b_id, playlist_id)
+    a_after, b_after, delta = rate_pair(a_before, b_before, winner_id == track_a_id)
+    ratings = ComparisonRatings(a_before, b_before, a_after, b_after)
+    comparison_id = insert_playlist_comparison(
+        conn, playlist_id, track_a_id, track_b_id, winner_id, ratings,
+        compared_at=compared_at,
+    )
+    return RecordedComparison(comparison_id, a_after, b_after, delta)
+
+
+def record_comparison_now(
+    playlist_id: int, track_a_id: int, track_b_id: int, winner_id: int
+) -> RecordedComparison:
+    """record_rated_comparison in its own transaction (the online endpoint)."""
+    with get_db_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            recorded = record_rated_comparison(conn, playlist_id, track_a_id, track_b_id, winner_id)
+        except Exception:
+            logger.exception(f"Failed to record comparison in playlist {playlist_id}")
+            conn.rollback()
+            raise
+        conn.commit()
+    return recorded
 
 
 def _revert_playlist_rating(
@@ -327,42 +373,47 @@ def _has_later_comparison(conn, playlist_id: int, row) -> bool:
     return later is not None
 
 
-def undo_playlist_comparison(playlist_id: int, comparison_id: int) -> tuple[int, int] | None:
-    """Delete one comparison and restore both tracks' ratings.
+def undo_comparison_on(conn, playlist_id: int, comparison_id: int) -> tuple[int, int] | None:
+    """Delete one comparison and restore both ratings on `conn`; caller commits.
 
-    Returns the pair's track ids, or None when refused: no such comparison in
-    this playlist, a later comparison involves either track, or either rating
-    changed since. Runs under BEGIN IMMEDIATE so no writer slips in between
-    the checks and the restore. History stores ids as TEXT.
+    Returns the pair's track ids, or None (nothing written) when refused: no
+    such comparison in this playlist, a later comparison involves either
+    track, or either rating changed since. History stores ids as TEXT.
     """
+    row = conn.execute(
+        """
+        SELECT id, track_a_id, track_b_id, winner_id,
+               track_a_playlist_rating_before, track_b_playlist_rating_before,
+               track_a_playlist_rating_after, track_b_playlist_rating_after
+        FROM playlist_comparison_history
+        WHERE id = ? AND playlist_id = ?
+        """,
+        (comparison_id, playlist_id),
+    ).fetchone()
+    if not row or _has_later_comparison(conn, playlist_id, row) or not _ratings_unchanged_since(conn, playlist_id, row):
+        return None
+    winner = str(row["winner_id"])
+    for side in ("a", "b"):
+        track_id = int(row[f"track_{side}_id"])
+        before = row[f"track_{side}_playlist_rating_before"]
+        _revert_playlist_rating(conn, track_id, playlist_id, before, winner == str(track_id))
+    conn.execute("DELETE FROM playlist_comparison_history WHERE id = ?", (comparison_id,))
+    return int(row["track_a_id"]), int(row["track_b_id"])
+
+
+def undo_playlist_comparison(playlist_id: int, comparison_id: int) -> tuple[int, int] | None:
+    """undo_comparison_on under BEGIN IMMEDIATE, so no writer slips in between
+    the checks and the restore."""
     with get_db_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            row = conn.execute(
-                """
-                SELECT id, track_a_id, track_b_id, winner_id,
-                       track_a_playlist_rating_before, track_b_playlist_rating_before,
-                       track_a_playlist_rating_after, track_b_playlist_rating_after
-                FROM playlist_comparison_history
-                WHERE id = ? AND playlist_id = ?
-                """,
-                (comparison_id, playlist_id),
-            ).fetchone()
-            if not row or _has_later_comparison(conn, playlist_id, row) or not _ratings_unchanged_since(conn, playlist_id, row):
-                conn.rollback()
-                return None
-            winner = str(row["winner_id"])
-            for side in ("a", "b"):
-                track_id = int(row[f"track_{side}_id"])
-                before = row[f"track_{side}_playlist_rating_before"]
-                _revert_playlist_rating(conn, track_id, playlist_id, before, winner == str(track_id))
-            conn.execute("DELETE FROM playlist_comparison_history WHERE id = ?", (comparison_id,))
-            conn.commit()
+            undone = undo_comparison_on(conn, playlist_id, comparison_id)
         except Exception:
             logger.exception(f"Failed to undo comparison {comparison_id} in playlist {playlist_id}")
             conn.rollback()
             raise
-    return int(row["track_a_id"]), int(row["track_b_id"])
+        conn.commit()
+    return undone
 
 
 class RankingComplete(Exception):
