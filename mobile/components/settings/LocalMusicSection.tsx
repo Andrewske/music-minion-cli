@@ -13,7 +13,7 @@ function IndexSummary({ index }: { index: LocalIndex | null }): ReactElement {
   if (!index) {
     return (
       <Text className="text-text-secondary text-sm mb-3">
-        No folder picked. Pick the Syncthing Music folder (the one that holds EDM/) so its tracks play from the phone.
+        No folder picked. Pick the Syncthing Music folder (or EDM inside it) so its tracks play from the phone.
       </Text>
     );
   }

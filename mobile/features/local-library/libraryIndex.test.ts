@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
-  buildCaseFoldMap,
+  buildLookupMaps,
   buildIndex,
   isIndexStale,
   lookupUri,
   parseStoredIndex,
-  withoutRelpath,
+  withoutUri,
 } from './libraryIndex';
 
 const ROOT = 'content://com.android.externalstorage.documents/tree/primary%3AMusic';
@@ -17,7 +17,7 @@ function sample() {
     { relpath: 'EDM/2026/a.mp3', uri: 'u-a-lower' },
     { relpath: 'Céline.mp3', uri: 'u-celine' },
   ], 1000);
-  return { index, caseFold: buildCaseFoldMap(index) };
+  return { index, caseFold: buildLookupMaps(index) };
 }
 
 describe('lookupUri', () => {
@@ -46,23 +46,36 @@ describe('lookupUri', () => {
   });
 });
 
-describe('withoutRelpath', () => {
+describe('withoutUri', () => {
   it('drops the entry without mutating the original', () => {
     const { index } = sample();
-    const next = withoutRelpath(index, 'EDM/2026/Song.mp3');
+    const next = withoutUri(index, 'u-song');
     expect(next.entries['EDM/2026/Song.mp3']).toBeUndefined();
     expect(next.count).toBe(3);
     expect(index.entries['EDM/2026/Song.mp3']).toBe('u-song');
   });
+});
 
-  it('drops the unambiguous case-insensitive match', () => {
-    expect(withoutRelpath(sample().index, 'edm/2026/song.MP3').count).toBe(3);
+describe('lookupUri across picked folders', () => {
+  const index = buildIndex(ROOT, [
+    { relpath: 'EDM/2026/Jan 26/x.mp3', uri: 'u-x' },
+    { relpath: 'EDM/2026/Feb 26/dup.mp3', uri: 'u-dup-1' },
+    { relpath: 'Other/Feb 26/dup.mp3', uri: 'u-dup-2' },
+  ], 1000);
+  const maps = buildLookupMaps(index);
+
+  it('matches when the picked folder sits above the pi root (Music vs Music/EDM)', () => {
+    expect(lookupUri(index, maps, '2026/Jan 26/x.mp3')).toBe('u-x');
   });
 
-  it('leaves the index alone for unknown or ambiguous relpaths', () => {
-    const { index } = sample();
-    expect(withoutRelpath(index, 'nope.mp3')).toBe(index);
-    expect(withoutRelpath(index, 'EDM/2026/A.MP3')).toBe(index);
+  it('matches when the picked folder sits below the pi root', () => {
+    const deep = buildIndex(ROOT, [{ relpath: 'Jan 26/x.mp3', uri: 'u-x' }], 1000);
+    expect(lookupUri(deep, buildLookupMaps(deep), '2026/Jan 26/x.mp3')).toBe('u-x');
+  });
+
+  it('returns null for ambiguous suffixes and bare filenames', () => {
+    expect(lookupUri(index, maps, 'Feb 26/dup.mp3')).toBeNull();
+    expect(lookupUri(index, maps, 'x.mp3')).toBeNull();
   });
 });
 

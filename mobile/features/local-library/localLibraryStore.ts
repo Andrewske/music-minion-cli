@@ -7,8 +7,8 @@ import { create } from 'zustand';
 import type { StoreApi, UseBoundStore } from 'zustand';
 import { walkLibrary } from './indexer';
 import type { DirectoryLister } from './indexer';
-import { buildCaseFoldMap, buildIndex, isIndexStale, lookupUri, withoutRelpath } from './libraryIndex';
-import type { CaseFoldMap, LocalIndex } from './libraryIndex';
+import { buildIndex, buildLookupMaps, isIndexStale, lookupUri, withoutUri } from './libraryIndex';
+import type { LocalIndex, LookupMaps } from './libraryIndex';
 
 export const AUTO_REINDEX_AFTER_MS = 24 * 60 * 60 * 1000;
 
@@ -24,7 +24,7 @@ export interface LocalLibraryDeps {
 
 export interface LocalLibraryState {
   index: LocalIndex | null;
-  caseFold: CaseFoldMap | null;
+  maps: LookupMaps | null;
   status: IndexStatus;
   error: string | null;
   hydrated: boolean;
@@ -44,7 +44,7 @@ const errorMessage = (err: unknown): string => (err instanceof Error ? err.messa
 
 /** Swap in a new index and persist it; status is left to the caller. */
 function commitIndex(set: Set, deps: LocalLibraryDeps, index: LocalIndex): void {
-  set({ index, caseFold: buildCaseFoldMap(index) });
+  set({ index, maps: buildLookupMaps(index) });
   try {
     deps.saveIndex(index);
   } catch (err) {
@@ -68,7 +68,7 @@ async function hydrateFromDisk(set: Set, deps: LocalLibraryDeps): Promise<void> 
   set({ status: 'loading' });
   try {
     const index = await deps.loadIndex();
-    set({ index, caseFold: index ? buildCaseFoldMap(index) : null, status: 'idle', hydrated: true });
+    set({ index, maps: index ? buildLookupMaps(index) : null, status: 'idle', hydrated: true });
   } catch (err) {
     set({ status: 'error', error: `Loading index failed: ${errorMessage(err)}`, hydrated: true });
   }
@@ -77,7 +77,7 @@ async function hydrateFromDisk(set: Set, deps: LocalLibraryDeps): Promise<void> 
 export function createLocalLibraryStore(deps: LocalLibraryDeps): UseBoundStore<StoreApi<LocalLibraryState>> {
   return create<LocalLibraryState>()((set, get) => ({
     index: null,
-    caseFold: null,
+    maps: null,
     status: 'idle',
     error: null,
     hydrated: false,
@@ -103,9 +103,10 @@ export function createLocalLibraryStore(deps: LocalLibraryDeps): UseBoundStore<S
       if (index && isIndexStale(index, deps.now(), AUTO_REINDEX_AFTER_MS)) await get().reindex();
     },
     dropRelpath: (relpath: string): void => {
-      const { index } = get();
-      if (index) commitIndex(set, deps, withoutRelpath(index, relpath));
+      const { index, maps } = get();
+      const uri = lookupUri(index, maps, relpath);
+      if (index && uri) commitIndex(set, deps, withoutUri(index, uri));
     },
-    lookup: (relpath: string | null | undefined): string | null => lookupUri(get().index, get().caseFold, relpath),
+    lookup: (relpath: string | null | undefined): string | null => lookupUri(get().index, get().maps, relpath),
   }));
 }

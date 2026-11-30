@@ -18,6 +18,14 @@ export interface LocalIndex {
 /** Lowercased relpath -> URI, or null when two files collide on case. */
 export type CaseFoldMap = ReadonlyMap<string, string | null>;
 
+/** Folder-boundary suffix -> URI, or null when ambiguous. */
+export type SuffixMap = ReadonlyMap<string, string | null>;
+
+export interface LookupMaps {
+  caseFold: CaseFoldMap;
+  suffix: SuffixMap;
+}
+
 export interface IndexEntry {
   relpath: string;
   uri: string;
@@ -39,35 +47,59 @@ export function buildCaseFoldMap(index: LocalIndex): CaseFoldMap {
 }
 
 /**
- * URI for a backend relpath: exact NFC match first, then a case-insensitive
- * match only when it is unambiguous (ambiguous collisions return null).
+ * Index keys by every proper suffix at a folder boundary (still containing a
+ * folder), so a backend relpath matches whichever parent folder was picked:
+ * picking `Music` gives `EDM/2026/x.mp3` while the pi's root is `Music/EDM`
+ * and sends `2026/x.mp3`. Colliding suffixes map to null (ambiguous).
+ */
+export function buildSuffixMap(index: LocalIndex): SuffixMap {
+  const map = new Map<string, string | null>();
+  for (const [relpath, uri] of Object.entries(index.entries)) {
+    for (const suffix of folderSuffixes(relpath)) map.set(suffix, map.has(suffix) ? null : uri);
+  }
+  return map;
+}
+
+function folderSuffixes(relpath: string): string[] {
+  const parts = relpath.split('/');
+  return parts.slice(1, -1).map((_, i) => parts.slice(i + 1).join('/'));
+}
+
+/** The relpath minus leading folders, longest first (picked folder is deeper than the pi's root). */
+function strippedCandidates(relpath: string): string[] {
+  return folderSuffixes(relpath);
+}
+
+/**
+ * URI for a backend relpath: exact NFC match, then an unambiguous
+ * case-insensitive match, then a match ignoring leading folders on either
+ * side (picked folder above or below the pi's library root).
  */
 export function lookupUri(
   index: LocalIndex | null,
-  caseFold: CaseFoldMap | null,
+  maps: LookupMaps | null,
   relpath: string | null | undefined,
 ): string | null {
   if (!index || !relpath) return null;
   const key = normalizeRelpath(relpath);
   const exact = index.entries[key];
   if (exact !== undefined) return exact;
-  return caseFold?.get(key.toLowerCase()) ?? null;
+  const folded = maps?.caseFold.get(key.toLowerCase());
+  if (folded) return folded;
+  const bySuffix = maps?.suffix.get(key);
+  if (bySuffix) return bySuffix;
+  const stripped = strippedCandidates(key).find((c) => index.entries[c] !== undefined);
+  return stripped === undefined ? null : index.entries[stripped];
 }
 
-/** Copy of the index without `relpath` (a local file that failed to play). */
-export function withoutRelpath(index: LocalIndex, relpath: string): LocalIndex {
-  const key = normalizeRelpath(relpath);
-  const exactKey = key in index.entries ? key : findCaseInsensitiveKey(index, key);
-  if (exactKey === null) return index;
-  const entries = { ...index.entries };
-  delete entries[exactKey];
+export function buildLookupMaps(index: LocalIndex): LookupMaps {
+  return { caseFold: buildCaseFoldMap(index), suffix: buildSuffixMap(index) };
+}
+
+/** Copy of the index without the file at `uri` (a local file that failed to play). */
+export function withoutUri(index: LocalIndex, uri: string): LocalIndex {
+  const entries = Object.fromEntries(Object.entries(index.entries).filter(([, u]) => u !== uri));
   return { ...index, entries, count: Object.keys(entries).length };
-}
-
-function findCaseInsensitiveKey(index: LocalIndex, key: string): string | null {
-  const lower = key.toLowerCase();
-  const matches = Object.keys(index.entries).filter((k) => k.toLowerCase() === lower);
-  return matches.length === 1 ? matches[0] : null;
 }
 
 /** True when the index is missing or older than `maxAgeMs`. */
