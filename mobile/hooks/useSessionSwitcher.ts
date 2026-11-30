@@ -18,6 +18,7 @@ import Toast from 'react-native-toast-message';
 import type { NavigationProp } from '@react-navigation/native';
 import type { BucketSession } from '@music-minion/shared';
 import { useOrganizerSessionActions } from './useOrganizerSessions';
+import { useSessionSettle } from './useSessionSettle';
 import { useOrganizerStore } from '../stores/organizerStore';
 import { usePlayerStore } from '../stores/playerStore';
 import { followSessionWithPlayback } from '../features/organizer/playbackRebind';
@@ -49,6 +50,8 @@ export interface SessionSwitcher {
   confirmFinish: () => void;
   /** True from the moment a transition starts until its playback rebind settles. */
   isChanging: boolean;
+  /** Waiting for the loaded session's changes to reach the server before a transition. */
+  syncing: boolean;
 }
 
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
@@ -119,10 +122,25 @@ function useSerializedChange(loadedId: string | undefined): { run: SessionChange
   return { run, busy };
 }
 
+/**
+ * Finishing, deleting or leaving (new/switch parks it) the loaded session
+ * acts on its membership: its outbox commands must land first.
+ */
+function useSettledRun(run: SessionChange, loadedId: string | undefined): { run: SessionChange; syncing: boolean } {
+  const { syncing, ensureSettled } = useSessionSettle();
+  const settledRun = useCallback<SessionChange>(
+    (action, success, failure) => run(async () => { await ensureSettled(loadedId); return action(); }, success, failure),
+    [run, ensureSettled, loadedId],
+  );
+  return { run: settledRun, syncing };
+}
+
 export function useSessionSwitcher(options: UseSessionSwitcherOptions): SessionSwitcher {
   useSyncLoadedSession(options);
   const actions = useOrganizerSessionActions(options.playlistId);
-  const { run, busy } = useSerializedChange(options.loaded?.id);
+  const serialized = useSerializedChange(options.loaded?.id);
+  const { run, syncing } = useSettledRun(serialized.run, options.loaded?.id);
+  const busy = serialized.busy;
   const { newSession, switchSession, deleteSession, finishSession } = actions;
   return {
     newSession: useCallback(() => run(newSession, null, 'Failed to start a new session'), [run, newSession]),
@@ -131,6 +149,7 @@ export function useSessionSwitcher(options: UseSessionSwitcherOptions): SessionS
     renameSession: useRename(actions.renameSession),
     confirmFinish: useConfirmFinish(run, finishSession, options.isDiscovery),
     isChanging: busy || actions.isChanging,
+    syncing,
   };
 }
 

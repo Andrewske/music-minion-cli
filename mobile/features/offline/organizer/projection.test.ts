@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { applyOp, conflictOps, groupBySession, pendingOps, projectSession, settledOps, toOp } from './projection';
-import { assign, entry, log, session, unassign } from './fixtures';
+import { applyOp, conflictOps, groupBySession, pendingOps, projectSession, appliedOps, toOp } from './projection';
+import { appliedRecord, assign, entry, log, session, unassign } from './fixtures';
 
 const ids = (s: ReturnType<typeof session>, bucketId: string): number[] =>
   s.buckets.find((b) => b.id === bucketId)?.track_ids ?? [];
@@ -91,13 +91,11 @@ describe('op helpers', () => {
     expect(conflictOps(log(assign('a', 1, 'conflict', 'x')), 's1')).toHaveLength(0);
   });
 
-  it('settledOps = undelivered entries that left the log', () => {
-    const a = assign('a', 1);
-    const b = assign('a', 2, 'sent');
-    const c = assign('a', 3);
-    const d = assign('a', 4, 'conflict');
-    const settled = settledOps(log(a, b, c, d), log(c), 's1');
-    expect(settled.map((o) => o.id)).toEqual([a.id, b.id]);
+  it('appliedOps reads organizer ops from applied-journal records only', () => {
+    const a = assign('a', 1, 'done');
+    const b = unassign('b', 4, 'done');
+    const other = { ...appliedRecord(a, 1, 2), id: 'p', kind: 'play.record' };
+    expect(appliedOps([appliedRecord(b, 1, 2), other, appliedRecord(a, 1, 2)]).map((o) => o.id)).toEqual([a.id, b.id]);
   });
 
   it('groupBySession keeps seq order within each session', () => {

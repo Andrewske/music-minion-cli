@@ -10,7 +10,9 @@ import type { PendingComparison, RatingTable, Rng } from '../offline/comparisons
 import { DEFAULT_RATING } from '../offline/comparisons/elo';
 import { toComparisonSnapshot } from '../offline/snapshots/snapshots';
 import type { WireComparisonSnapshot, WireComparisonTrack } from '../offline/snapshots/snapshots';
-import type { OutboxEntry, OutboxEntryState, OutboxLog } from '../offline/outbox/outboxTypes';
+import { newlyApplied } from '../offline/outbox/appliedJournal';
+import { appliedOf } from '../offline/outbox/outbox';
+import type { AppliedRecord, OutboxEntry, OutboxEntryState, OutboxLog } from '../offline/outbox/outboxTypes';
 
 export const RECORD_KIND = 'comparison.record';
 export const UNDO_KIND = 'comparison.undo';
@@ -67,13 +69,21 @@ const toComparison = (p: RecordPayload): PendingComparison => ({
   playlistId: p.playlistId, trackAId: p.trackAId, trackBId: p.trackBId, winnerId: p.winnerId,
 });
 
-/** Record ids that an undo command (in any state) points at. */
-const undoneIds = (log: OutboxLog): ReadonlySet<string> =>
-  new Set(log.entries.filter((e) => e.kind === UNDO_KIND && isUndoPayload(e.payload))
+type Command = Pick<OutboxEntry, 'id' | 'seq' | 'kind' | 'payload' | 'serverId'>;
+
+/** Outbox entries + unacked applied records of one server (foreign entries are quarantined, never applied). */
+const commandsOf = (log: OutboxLog, serverId: string): { entries: OutboxEntry[]; applied: AppliedRecord[] } => ({
+  entries: log.entries.filter((e) => e.serverId === serverId),
+  applied: appliedOf(log).filter((r) => r.serverId === serverId),
+});
+
+/** Record ids that an undo command (queued, in any state, or applied) points at. */
+const undoneIds = (commands: readonly Command[]): ReadonlySet<string> =>
+  new Set(commands.filter((e) => e.kind === UNDO_KIND && isUndoPayload(e.payload))
     .map((e) => (e.payload as UndoPayload).commandId));
 
-const recordsFor = (log: OutboxLog, playlistId: number): OutboxEntry[] =>
-  log.entries
+const recordsFor = <C extends Command>(commands: readonly C[], playlistId: number): C[] =>
+  commands
     .filter((e) => e.kind === RECORD_KIND && isRecordPayload(e.payload) && e.payload.playlistId === playlistId)
     .sort((a, b) => a.seq - b.seq);
 
@@ -81,19 +91,20 @@ const recordsFor = (log: OutboxLog, playlistId: number): OutboxEntry[] =>
 const WILL_APPLY: ReadonlySet<OutboxEntryState> = new Set(['pending', 'sent']);
 
 /**
- * Comparisons the snapshot doesn't know about yet, in apply order:
- * session votes already applied and compacted out of the log, then the
- * playlist's records still in the outbox. Undone records drop out.
+ * Comparisons the snapshot doesn't know about yet, in apply order: session
+ * votes already acked out of the journal (this screen's snapshot predates
+ * them), applied votes still in the journal (the stored snapshot predates
+ * them), then the playlist's records still in the outbox. Undone records
+ * drop out. Only `serverId`'s commands count.
  */
-export const pendingForProjection = (log: OutboxLog, playlistId: number, session: readonly SessionVote[]): PendingComparison[] => {
-  const undone = undoneIds(log);
-  const records = recordsFor(log, playlistId);
-  const inLog = new Set(records.map((e) => e.id));
-  const applied = session.filter((v) => !inLog.has(v.commandId) && !undone.has(v.commandId)).map((v) => v.comparison);
-  const queued = records
-    .filter((e) => WILL_APPLY.has(e.state) && !undone.has(e.id))
-    .map((e) => toComparison(e.payload as RecordPayload));
-  return [...applied, ...queued];
+export const pendingForProjection = (log: OutboxLog, playlistId: number, session: readonly SessionVote[], serverId: string): PendingComparison[] => {
+  const { entries, applied } = commandsOf(log, serverId);
+  const undone = undoneIds([...entries, ...applied]);
+  const queued = recordsFor(entries, playlistId).filter((e) => WILL_APPLY.has(e.state) && !undone.has(e.id));
+  const journal = recordsFor(applied, playlistId).filter((r) => !undone.has(r.id));
+  const known = new Set([...recordsFor(entries, playlistId), ...journal].map((e) => e.id));
+  const acked = session.filter((v) => !known.has(v.commandId) && !undone.has(v.commandId)).map((v) => v.comparison);
+  return [...acked, ...[...journal, ...queued].map((e) => toComparison(e.payload as RecordPayload))];
 };
 
 /** Undo: a record that never left the phone is discarded; anything else gets a `comparison.undo`. */
@@ -160,10 +171,9 @@ export const nextOfflinePair = ({ snapshot, pending, onDevice, rng }: OfflinePai
 export const relpathOf = (snapshot: WireComparisonSnapshot, trackId: number): string | null =>
   snapshot.tracks.find((t) => t.id === trackId)?.libraryRelpath ?? null;
 
-/** Comparison commands that settled between two outbox logs (applied, or gone from the log). */
+/** Playlists whose comparison commands the server just confirmed (new applied-journal records). */
 export const settledComparisonPlaylists = (prev: OutboxLog, next: OutboxLog): number[] => {
-  const stillOpen = new Set(next.entries.filter((e) => e.state !== 'done').map((e) => e.id));
-  const settled = prev.entries.filter((e) => (e.kind === RECORD_KIND || e.kind === UNDO_KIND) && e.state !== 'done' && !stillOpen.has(e.id));
-  const ids = settled.map((e) => (isRecord(e.payload) && typeof e.payload.playlistId === 'number' ? e.payload.playlistId : null));
+  const settled = newlyApplied(prev, next).filter((r) => r.kind === RECORD_KIND || r.kind === UNDO_KIND);
+  const ids = settled.map((r) => (isRecord(r.payload) && typeof r.payload.playlistId === 'number' ? r.payload.playlistId : null));
   return [...new Set(ids.filter((id): id is number => id !== null))];
 };

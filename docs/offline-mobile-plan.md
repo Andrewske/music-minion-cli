@@ -375,3 +375,9 @@ GPT-6.2 Sol review of v1 (2026-11-30), all accepted:
 - MEDIUM: SAF id parsing is provider-specific; listing costs one MIME query per child. -> provider validation; native child query fallback.
 - MEDIUM: API reachability, WS readiness and playback ownership conflated. -> three states, server identity namespacing.
 - MEDIUM: PR slicing delayed acceptance tests. -> resequenced as above.
+
+GPT-6.2 review of the combined offline build, snapshot consistency (2026-11-30), fixed in `fix/offline-snapshot-consistency`:
+
+- CRITICAL: prepared snapshots were read by id without checking their server. -> files and indexes stored per server (`srv-<server_id>--<name>`, legacy files migrated on hydrate), reads accept only files stamped for the known server, comparison/organizer commands carry the snapshot's `serverId`.
+- HIGH: snapshots forgot successful writes (parallel replay + refresh, success inferred from an entry disappearing, so discarded entries folded in). -> applied journal in the outbox file (moved there by compaction in the same atomic write), acked by the snapshot writer once its file shows the outcome; a fetched snapshot is rejected when a write for that entity was in flight or landed during the fetch (`appliedJournal.judgeFetch`); reconnect drains before it refreshes; organizer session writes are serialized.
+- HIGH: online organizer actions could run before the session's assigns reached the server, and settled-entry reconciliation refetched with the create-or-resume POST. -> the open session refetches with the read-only GET; apply, finish, reorder/shuffle, delete/move bucket and session switches wait (15 s, "Syncing…" in the status bar) for the session's outbox entries and stop with a message on a conflict.

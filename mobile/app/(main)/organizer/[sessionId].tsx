@@ -302,6 +302,7 @@ export default function SessionScreen(): React.JSX.Element {
         asOf={organizer.asOf}
         pending={organizer.pendingCount}
         conflicts={organizer.conflictCount}
+        syncing={organizer.syncing || sessions.syncing}
       />
       <View className="flex-1">
         <FlatList

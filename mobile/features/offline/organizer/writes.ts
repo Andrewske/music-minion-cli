@@ -6,6 +6,7 @@
  * the direct REST call, online only.
  */
 import type { Bucket, BucketSession } from '@music-minion/shared';
+import type { EnqueueOptions } from '../outbox/outboxTypes';
 import { bucketBlockedReason } from './gating';
 import { ASSIGN_KIND, UNASSIGN_KIND, type BucketTrackPayload, type OrganizerCommandKind } from './projection';
 import { isLinkedBucket } from './sessionSnapshot';
@@ -17,7 +18,9 @@ export interface OrganizerCommand {
 }
 
 export interface MembershipWriteDeps {
-  readonly enqueue: (kind: string, payload: unknown, entityKeys: readonly string[]) => Promise<unknown>;
+  readonly enqueue: (kind: string, payload: unknown, entityKeys: readonly string[], opts?: EnqueueOptions) => Promise<unknown>;
+  /** Server the shown session came from (prepared snapshot's serverId, or the live server); stamps the command. */
+  readonly serverId: string | null;
   readonly direct: (kind: OrganizerCommandKind, bucketId: string, trackId: number) => Promise<unknown>;
   readonly isReachable: () => boolean;
 }
@@ -53,7 +56,7 @@ export async function writeMembership(
   if (route === 'direct') await deps.direct(kind, bucket.id, trackId);
   else {
     const cmd = organizerCommand(kind, session.id, bucket.id, trackId);
-    await deps.enqueue(cmd.kind, cmd.payload, cmd.entityKeys);
+    await deps.enqueue(cmd.kind, cmd.payload, cmd.entityKeys, deps.serverId === null ? undefined : { serverId: deps.serverId });
   }
   return route;
 }

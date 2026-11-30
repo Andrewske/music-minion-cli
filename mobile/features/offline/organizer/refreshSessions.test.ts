@@ -3,6 +3,7 @@ import type { ActiveSessionSummary, TrackName } from '@music-minion/shared';
 import { defaultSessionSelection, fetchTrackMeta, refreshSelectedSessions, withLiveSession, type SessionRefreshDeps } from './refreshSessions';
 import { EMPTY_ORGANIZER_INDEX, LOOKUP_CHUNK_SIZE, sessionFile } from './sessionSnapshot';
 import { bucket, session } from './fixtures';
+import { EMPTY_LOG } from '../outbox/outboxTypes';
 
 const active = (id: string, playlist = 'NYE'): ActiveSessionSummary => ({
   id, playlist_id: 7, playlist_name: playlist, name: null, last_opened_at: null, bucket_count: 0, assigned_count: 0,
@@ -33,6 +34,8 @@ const fake = (sessions: Record<string, unknown>, list: ActiveSessionSummary[]): 
     writeFile: async (name, value) => { files.set(name, value); },
     deleteFile: async (name) => { files.delete(name); },
     now: () => 5000,
+    getOutboxLog: async () => EMPTY_LOG,
+    ackApplied: async () => undefined,
   };
 };
 

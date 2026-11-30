@@ -19,8 +19,7 @@ import {
 import type { ControllerDeps, OrganizerPlayInput, PlayRequestBody } from '../features/local-player/controller';
 import type { TransportActions } from '../features/local-player/facade';
 import { connectivityPort, outboxEnqueue, preparedPlaylistsPort } from '../features/local-player/dataLayerAdapters';
-import { readJsonFile } from '../features/offline/storage/jsonFile';
-import { enqueueCommand, useConnectivityStore } from './offlineStores';
+import { enqueueCommand, readPreparedFile, useConnectivityStore } from './offlineStores';
 import { expoFileStore } from '../features/local-player/fileStore';
 import { dropFailedLocalFile, resolvePlaybackUri, resolveStreamSource } from '../services/playbackSource';
 import type { PlaybackSource } from '../services/playbackSource';
@@ -29,7 +28,7 @@ import { useLocalLibraryStore } from './localLibraryStore';
 
 // ── seams: offline data layer ────────────────────────────────────────────
 export const connectivity = connectivityPort(useConnectivityStore);
-const prepared = preparedPlaylistsPort(readJsonFile);
+const prepared = preparedPlaylistsPort(readPreparedFile);
 
 export const useLocalPlayerStore = createLocalPlayerStore();
 

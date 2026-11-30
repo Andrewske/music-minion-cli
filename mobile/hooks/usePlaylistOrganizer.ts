@@ -2,15 +2,18 @@
  * Playlist organizer hook: one bucket session, offline-aware.
  *
  * Read model (offline plan Phase 4a): a server copy of the session (the live
- * create-or-resume query while reachable, else the fresher of its cached copy
- * and the prepared snapshot) + undelivered bucket.assign/unassign outbox
- * entries. A rejected command drops out of the projection; there is no
- * whole-session rollback. When entries settle, they are folded into the
- * cached session and the query is refetched so server truth takes over.
+ * query while reachable, else the fresher of its cached copy and the
+ * prepared snapshot) + undelivered bucket.assign/unassign outbox entries. A
+ * rejected command drops out of the projection; there is no whole-session
+ * rollback. When the server confirms entries (applied journal, never an
+ * entry just disappearing), they fold into the cached session and the query
+ * refetches with the read-only GET so server truth takes over.
  *
  * Writes: assign/unassign go through the outbox (one path, online and
- * offline). Every other action needs the server; offline it rejects with
- * the gate's one-line reason (the screen also disables it).
+ * offline), stamped with the shown copy's server. Every other action needs
+ * the server; offline it rejects with the gate's one-line reason (the screen
+ * also disables it). Actions that depend on membership first wait for this
+ * session's outbox entries to settle (useSessionSettle).
  */
 import { useCallback, useEffect, useMemo } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
@@ -21,7 +24,10 @@ import { organizerSessionKey } from './useOrganizerSessions';
 import { isApiReachable } from '../features/offline/connectivity/connectivity';
 import { chooseBase, type BaseSource } from '../features/offline/organizer/baseSession';
 import { actionBlockedReason, type OrganizerAction } from '../features/offline/organizer/gating';
-import { ASSIGN_KIND, applyOps, conflictOps, pendingOps, projectSession, settledOps, type OrganizerCommandKind } from '../features/offline/organizer/projection';
+import { fetchLiveSession } from '../features/offline/organizer/liveSession';
+import { ASSIGN_KIND, appliedOps, applyOps, conflictOps, pendingOps, projectSession, type OrganizerCommandKind } from '../features/offline/organizer/projection';
+import { newlyApplied, type FetchWindow } from '../features/offline/outbox/appliedJournal';
+import { useSessionSettle } from './useSessionSettle';
 import type { PreparedSession } from '../features/offline/organizer/sessionSnapshot';
 import { writeMembership, type MembershipWriteDeps } from '../features/offline/organizer/writes';
 import type { SnapshotTrack } from '../features/offline/snapshots/snapshots';
@@ -61,6 +67,8 @@ export interface UsePlaylistOrganizerReturn {
   reorderTracks: (bucketId: string, trackIds: number[]) => Promise<void>;
   applyOrder: () => Promise<void>;
   isApplying: boolean;
+  /** A dependent action is waiting for this session's changes to reach the server. */
+  syncing: boolean;
 }
 
 const NO_TRACKS: Readonly<Record<string, SnapshotTrack>> = {};
@@ -83,15 +91,15 @@ function usePreparedSession(sessionId: string): PreparedState {
 }
 
 /**
- * Settled entries (applied, compacted out of the outbox) fold into the cached
- * session at once, then the query refetches: no flicker between the drain and
- * the refetch.
+ * Entries the server confirmed (new applied-journal records) fold into the
+ * cached session at once, then the query refetches (read-only GET): no
+ * flicker between the drain and the refetch. Discarded entries never count.
  */
 function useSettledSync(queryClient: QueryClient, queryKey: readonly unknown[], sessionId: string | undefined): void {
   useEffect(() => {
     if (!sessionId) return undefined;
     return useOutboxStore.subscribe((next, prev) => {
-      const ops = settledOps(prev.log, next.log, sessionId);
+      const ops = appliedOps(newlyApplied(prev.log, next.log)).filter((op) => op.payload.sessionId === sessionId);
       if (ops.length === 0) return;
       queryClient.setQueryData<BucketSession>(queryKey, (s) => (s && s.id === sessionId ? applyOps(s, ops) : s));
       void queryClient.invalidateQueries({ queryKey });
@@ -99,19 +107,33 @@ function useSettledSync(queryClient: QueryClient, queryKey: readonly unknown[], 
   }, [queryClient, queryKey, sessionId]);
 }
 
-/** A fresh live copy of a prepared session refreshes its snapshot file. */
-function useSaveLive(session: BucketSession | undefined, updatedAt: number): void {
+/** Fetch windows of GET results, by object identity (the query disables structural sharing). */
+const liveWindows = new WeakMap<BucketSession, FetchWindow>();
+
+const liveSessionDeps = { getSession: bucketsApi.getSession, createOrResume: bucketsApi.createOrResumeSession, now: Date.now };
+
+async function fetchOpen(queryClient: QueryClient, queryKey: readonly unknown[], routeSessionId: string, playlistId: number): Promise<BucketSession> {
+  const openId = queryClient.getQueryData<BucketSession>(queryKey)?.id ?? routeSessionId;
+  const { session, window } = await fetchLiveSession(liveSessionDeps, openId, playlistId);
+  if (window) liveWindows.set(session, window);
+  return session;
+}
+
+/** A GET copy of a prepared session refreshes its snapshot file (if consistent with the outbox). */
+function useSaveLive(session: BucketSession | undefined): void {
   useEffect(() => {
-    if (session && updatedAt > 0) void useOrganizerSnapshotStore.getState().saveLive(session);
-  }, [session, updatedAt]);
+    const window = session ? liveWindows.get(session) : undefined;
+    if (session && window) void useOrganizerSnapshotStore.getState().saveLive(session, window);
+  }, [session]);
 }
 
 const directWrite = (kind: OrganizerCommandKind, bucketId: string, trackId: number): Promise<unknown> =>
   kind === ASSIGN_KIND ? bucketsApi.assignTrack(bucketId, trackId) : bucketsApi.unassignTrack(bucketId, trackId);
 
-function membershipDeps(queryClient: QueryClient, queryKey: readonly unknown[]): MembershipWriteDeps {
+function membershipDeps(queryClient: QueryClient, queryKey: readonly unknown[], serverId: string | null): MembershipWriteDeps {
   return {
     enqueue: enqueueCommand,
+    serverId,
     direct: async (kind, bucketId, trackId) => {
       await directWrite(kind, bucketId, trackId);
       await queryClient.invalidateQueries({ queryKey });
@@ -124,15 +146,17 @@ export function usePlaylistOrganizer({ playlistId, sessionId, enabled = true }: 
   const queryClient = useQueryClient();
   const queryKey = useMemo(() => organizerSessionKey(playlistId), [playlistId]);
   const reachable = useConnectivityStore(isApiReachable);
+  const liveServerId = useConnectivityStore((s) => s.serverId);
   const { prepared, loading: preparedLoading } = usePreparedSession(sessionId);
 
   const live = useQuery({
     queryKey,
-    queryFn: () => bucketsApi.createOrResumeSession(playlistId),
+    queryFn: () => fetchOpen(queryClient, queryKey, sessionId, playlistId),
     enabled: enabled && !!playlistId && reachable,
     staleTime: 5 * 60 * 1000,
+    structuralSharing: false,
   });
-  useSaveLive(live.data, live.dataUpdatedAt);
+  useSaveLive(live.data);
 
   const base = useMemo(
     () => chooseBase({
@@ -153,8 +177,12 @@ export function usePlaylistOrganizer({ playlistId, sessionId, enabled = true }: 
     (action: OrganizerAction): string | null => actionBlockedReason(action, { reachable, session }),
     [reachable, session]
   );
-  const mutations = useServerMutations(queryClient, queryKey, session, blockedReason);
-  const membership = useMembership(queryClient, queryKey, session);
+  const { syncing, ensureSettled } = useSessionSettle();
+  const settle = useCallback(() => ensureSettled(session?.id), [ensureSettled, session?.id]);
+  const mutations = useServerMutations(queryClient, queryKey, session, { gate: blockedReason, settle });
+  // Commands carry the identity of the copy they were made from.
+  const serverId = base?.source === 'prepared' ? (prepared?.serverId ?? null) : liveServerId;
+  const membership = useMembership(queryClient, queryKey, session, serverId);
 
   return {
     session,
@@ -169,6 +197,7 @@ export function usePlaylistOrganizer({ playlistId, sessionId, enabled = true }: 
     pendingCount,
     conflictCount,
     blockedReason,
+    syncing,
     ...membership,
     ...mutations,
   };
@@ -177,14 +206,14 @@ export function usePlaylistOrganizer({ playlistId, sessionId, enabled = true }: 
 type MembershipActions = Pick<UsePlaylistOrganizerReturn, 'assignTrack' | 'unassignTrack'>;
 
 /** Assign/unassign: acknowledged once the outbox has the command on disk. */
-function useMembership(queryClient: QueryClient, queryKey: readonly unknown[], session: BucketSession | undefined): MembershipActions {
+function useMembership(queryClient: QueryClient, queryKey: readonly unknown[], session: BucketSession | undefined, serverId: string | null): MembershipActions {
   const write = useCallback(
     async (action: 'assign' | 'unassign', bucketId: string, trackId: number): Promise<void> => {
       const bucket = session?.buckets.find((b) => b.id === bucketId);
       if (!session || !bucket) throw new Error(`Organizer ${action}: bucket ${bucketId} is not in the loaded session`);
-      await writeMembership(membershipDeps(queryClient, queryKey), action, session, bucket, trackId);
+      await writeMembership(membershipDeps(queryClient, queryKey, serverId), action, session, bucket, trackId);
     },
-    [queryClient, queryKey, session]
+    [queryClient, queryKey, session, serverId]
   );
   return {
     assignTrack: useCallback((bucketId: string, trackId: number) => write('assign', bucketId, trackId), [write]),
@@ -195,23 +224,40 @@ function useMembership(queryClient: QueryClient, queryKey: readonly unknown[], s
 type ServerActions = Omit<
   UsePlaylistOrganizerReturn,
   'session' | 'isLoading' | 'error' | 'buckets' | 'unassignedTrackIds' | 'reachable' | 'source' | 'preparedTracks' |
-  'asOf' | 'pendingCount' | 'conflictCount' | 'blockedReason' | 'assignTrack' | 'unassignTrack'
+  'asOf' | 'pendingCount' | 'conflictCount' | 'blockedReason' | 'assignTrack' | 'unassignTrack' | 'syncing'
 >;
-
-/** Run `fn` only when `action` is allowed right now; otherwise reject with the reason. */
-const gated = <A extends unknown[], R>(
-  blockedReason: (action: OrganizerAction) => string | null,
-  action: OrganizerAction,
-  fn: (...args: A) => Promise<R>
-): ((...args: A) => Promise<R>) => (...args: A): Promise<R> => {
-  const reason = blockedReason(action);
-  return reason === null ? fn(...args) : Promise.reject(new Error(reason));
-};
 
 type Gate = (action: OrganizerAction) => string | null;
 type Invalidate = () => Promise<void>;
 
-function useBucketMutations(invalidate: Invalidate, session: BucketSession | undefined, gate: Gate): Pick<ServerActions, 'createBucket' | 'updateBucket' | 'deleteBucket'> {
+interface Guards {
+  readonly gate: Gate;
+  /** Waits for this session's outbox entries to land; rejects with the reason it can't. */
+  readonly settle: () => Promise<void>;
+}
+
+/** Run `fn` only when `action` is allowed right now; otherwise reject with the reason. */
+const gated = <A extends unknown[], R>(
+  gate: Gate,
+  action: OrganizerAction,
+  fn: (...args: A) => Promise<R>
+): ((...args: A) => Promise<R>) => (...args: A): Promise<R> => {
+  const reason = gate(action);
+  return reason === null ? fn(...args) : Promise.reject(new Error(reason));
+};
+
+/** `gated`, and the server must have this session's assigns first (membership-dependent actions). */
+const gatedAfterSync = <A extends unknown[], R>(
+  guards: Guards,
+  action: OrganizerAction,
+  fn: (...args: A) => Promise<R>
+): ((...args: A) => Promise<R>) => gated(guards.gate, action, async (...args: A): Promise<R> => {
+  await guards.settle();
+  return fn(...args);
+});
+
+function useBucketMutations(invalidate: Invalidate, session: BucketSession | undefined, guards: Guards): Pick<ServerActions, 'createBucket' | 'updateBucket' | 'deleteBucket'> {
+  const { gate } = guards;
   const create = useMutation({
     mutationFn: (params: { name: string; emojiId?: string }) => {
       if (!session) throw new Error('No active session');
@@ -229,11 +275,11 @@ function useBucketMutations(invalidate: Invalidate, session: BucketSession | und
     createBucket: gated(gate, 'createBucket', (name: string, emojiId?: string) => create.mutateAsync({ name, emojiId })),
     updateBucket: gated(gate, 'renameBucket', (bucketId: string, updates: { name?: string; emoji_id?: string | null }) =>
       update.mutateAsync({ bucketId, updates })),
-    deleteBucket: gated(gate, 'deleteBucket', (bucketId: string) => remove.mutateAsync(bucketId)),
+    deleteBucket: gatedAfterSync(guards, 'deleteBucket', (bucketId: string) => remove.mutateAsync(bucketId)),
   };
 }
 
-function useOrderMutations(invalidate: Invalidate, gate: Gate): Pick<ServerActions, 'moveBucket' | 'shuffleBucket' | 'reorderTracks'> {
+function useOrderMutations(invalidate: Invalidate, guards: Guards): Pick<ServerActions, 'moveBucket' | 'shuffleBucket' | 'reorderTracks'> {
   const move = useMutation({
     mutationFn: (params: { bucketId: string; direction: 'up' | 'down' }) => bucketsApi.moveBucket(params.bucketId, params.direction),
     onSuccess: invalidate,
@@ -244,13 +290,13 @@ function useOrderMutations(invalidate: Invalidate, gate: Gate): Pick<ServerActio
     onSuccess: invalidate,
   });
   return {
-    moveBucket: gated(gate, 'moveBucket', (bucketId: string, direction: 'up' | 'down') => move.mutateAsync({ bucketId, direction })),
-    shuffleBucket: gated(gate, 'shuffleBucket', (bucketId: string) => shuffle.mutateAsync(bucketId)),
-    reorderTracks: gated(gate, 'reorderTracks', (bucketId: string, trackIds: number[]) => reorder.mutateAsync({ bucketId, trackIds })),
+    moveBucket: gatedAfterSync(guards, 'moveBucket', (bucketId: string, direction: 'up' | 'down') => move.mutateAsync({ bucketId, direction })),
+    shuffleBucket: gatedAfterSync(guards, 'shuffleBucket', (bucketId: string) => shuffle.mutateAsync(bucketId)),
+    reorderTracks: gatedAfterSync(guards, 'reorderTracks', (bucketId: string, trackIds: number[]) => reorder.mutateAsync({ bucketId, trackIds })),
   };
 }
 
-function useApplyMutation(queryClient: QueryClient, invalidate: Invalidate, session: BucketSession | undefined, gate: Gate): Pick<ServerActions, 'applyOrder' | 'isApplying'> {
+function useApplyMutation(queryClient: QueryClient, invalidate: Invalidate, session: BucketSession | undefined, guards: Guards): Pick<ServerActions, 'applyOrder' | 'isApplying'> {
   const apply = useMutation({
     mutationFn: () => {
       if (!session) throw new Error('No active session');
@@ -261,7 +307,7 @@ function useApplyMutation(queryClient: QueryClient, invalidate: Invalidate, sess
       void queryClient.invalidateQueries({ queryKey: ['playlists'] });
     },
   });
-  return { applyOrder: gated(gate, 'apply', () => apply.mutateAsync()), isApplying: apply.isPending };
+  return { applyOrder: gatedAfterSync(guards, 'apply', () => apply.mutateAsync()), isApplying: apply.isPending };
 }
 
 /** Online-only organizer actions (plan: offline in 4b at the earliest). */
@@ -269,12 +315,12 @@ function useServerMutations(
   queryClient: QueryClient,
   queryKey: readonly unknown[],
   session: BucketSession | undefined,
-  gate: Gate
+  guards: Guards
 ): ServerActions {
   const invalidate = (): Promise<void> => queryClient.invalidateQueries({ queryKey });
   return {
-    ...useBucketMutations(invalidate, session, gate),
-    ...useOrderMutations(invalidate, gate),
-    ...useApplyMutation(queryClient, invalidate, session, gate),
+    ...useBucketMutations(invalidate, session, guards),
+    ...useOrderMutations(invalidate, guards),
+    ...useApplyMutation(queryClient, invalidate, session, guards),
   };
 }

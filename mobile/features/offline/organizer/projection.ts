@@ -6,7 +6,7 @@
  * is no snapshot rollback.
  */
 import type { BucketSession } from '@music-minion/shared';
-import type { OutboxEntry, OutboxLog } from '../outbox/outboxTypes';
+import type { AppliedRecord, OutboxEntry, OutboxLog } from '../outbox/outboxTypes';
 
 export const ASSIGN_KIND = 'bucket.assign';
 export const UNASSIGN_KIND = 'bucket.unassign';
@@ -35,8 +35,8 @@ export const parsePayload = (raw: unknown): BucketTrackPayload | null => {
   return { sessionId: raw.sessionId, bucketId: raw.bucketId, trackId: Number(raw.trackId) };
 };
 
-/** An outbox entry as an organizer op, or null for any other kind / a bad payload. */
-export const toOp = (entry: OutboxEntry): OrganizerOp | null => {
+/** An outbox entry or applied record as an organizer op; null for any other kind / a bad payload. */
+export const toOp = (entry: Pick<OutboxEntry, 'id' | 'seq' | 'kind' | 'payload'>): OrganizerOp | null => {
   if (!isOrganizerKind(entry.kind)) return null;
   const payload = parsePayload(entry.payload);
   return payload ? { id: entry.id, seq: entry.seq, kind: entry.kind, payload } : null;
@@ -59,15 +59,9 @@ export const pendingOps = (log: OutboxLog, sessionId: string | null): OrganizerO
 export const conflictOps = (log: OutboxLog, sessionId: string): OrganizerOp[] =>
   opsFor(log.entries.filter((e) => e.state === 'conflict' || e.state === 'failed'), sessionId);
 
-/**
- * Undelivered ops for `sessionId` in `prev` that left the log by `next`: the
- * drainer compacts applied entries away. (Sync issues can only discard
- * conflict/failed entries, which never count as undelivered.)
- */
-export const settledOps = (prev: OutboxLog, next: OutboxLog, sessionId: string | null): OrganizerOp[] => {
-  const still = new Set(next.entries.map((e) => e.id));
-  return pendingOps(prev, sessionId).filter((op) => !still.has(op.id));
-};
+/** Applied-journal records as organizer ops (other kinds dropped), in seq order. */
+export const appliedOps = (records: readonly AppliedRecord[]): OrganizerOp[] =>
+  records.map(toOp).filter((op): op is OrganizerOp => op !== null).sort((a, b) => a.seq - b.seq);
 
 const universe = (session: BucketSession): Set<number> => {
   const ids = new Set<number>(session.unassigned_track_ids);

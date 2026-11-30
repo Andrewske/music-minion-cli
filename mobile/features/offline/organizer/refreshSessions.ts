@@ -6,6 +6,9 @@
  * A session whose fetch fails keeps its previous file and meta.
  */
 import type { ActiveSessionSummary, BucketSession, TrackName } from '@music-minion/shared';
+import { judgeFetch, type FetchWindow } from '../outbox/appliedJournal';
+import type { OutboxLog } from '../outbox/outboxTypes';
+import { appliedOps, applyOps } from './projection';
 import {
   LOOKUP_CHUNK_SIZE,
   SESSION_SNAPSHOT_SCHEMA_VERSION,
@@ -29,6 +32,10 @@ export interface SessionRefreshDeps {
   readonly writeFile: (name: string, value: unknown) => Promise<void>;
   readonly deleteFile: (name: string) => Promise<void>;
   readonly now: () => number;
+  /** The outbox file right now (journal + in-flight entries; not the UI mirror) for the freshness check. */
+  readonly getOutboxLog: () => Promise<OutboxLog>;
+  /** Drop applied-journal records the written session file already shows. */
+  readonly ackApplied: (ids: readonly string[]) => Promise<void>;
 }
 
 export interface SessionRefreshOutcome {
@@ -57,8 +64,26 @@ const fetchParsedSession = async (deps: SessionRefreshDeps, sessionId: string): 
   return session;
 };
 
-/** Fetch one session + its track metadata, then write its file. */
+export const sessionEntityKey = (sessionId: string): string => `session:${sessionId}`;
+
+/**
+ * Write a fetched copy of a session only when it is provably consistent with
+ * this phone's writes (judgeFetch). Applied writes the copy predates are
+ * folded in (assign/unassign are idempotent), then every journal record for
+ * the session is acked: the file now shows them all.
+ */
+export const writeFetchedSession = async (deps: SessionRefreshDeps, prepared: PreparedSession, w: FetchWindow): Promise<PreparedSession> => {
+  const verdict = judgeFetch(await deps.getOutboxLog(), prepared.serverId, sessionEntityKey(prepared.sessionId), w);
+  if (verdict.kind === 'reject') throw new Error(`organizer session ${prepared.sessionId} kept: ${verdict.reason}`);
+  const next = { ...prepared, session: applyOps(prepared.session, appliedOps(verdict.excluded)) };
+  await deps.writeFile(sessionFile(prepared.sessionId), next);
+  await deps.ackApplied([...verdict.included, ...verdict.excluded].map((r) => r.id));
+  return next;
+};
+
+/** Fetch one session + its track metadata, then write its file (if fresh enough). */
 export const refreshSession = async (deps: SessionRefreshDeps, sessionId: string, serverId: string, playlistName: string): Promise<PreparedSession> => {
+  const startedAt = deps.now();
   const session = await fetchParsedSession(deps, sessionId);
   const names = await fetchTrackMeta(deps, sessionTrackIdSet(session));
   const prepared: PreparedSession = {
@@ -71,8 +96,7 @@ export const refreshSession = async (deps: SessionRefreshDeps, sessionId: string
     session,
     tracks: tracksById(names.map(trackFromLookup)),
   };
-  await deps.writeFile(sessionFile(sessionId), prepared);
-  return prepared;
+  return writeFetchedSession(deps, prepared, { startedAt, endedAt: prepared.fetchedAt });
 };
 
 const playlistNameFor = (id: string, active: readonly ActiveSessionSummary[], index: OrganizerIndex): string =>
@@ -124,9 +148,9 @@ export const refreshSelectedSessions = async (
  * keep the stored track metadata, replace the session, re-stamp fetchedAt.
  * Tracks new to the session have no name until the next full refresh.
  */
-export const withLiveSession = (prev: PreparedSession, session: BucketSession, now: number): PreparedSession => ({
+export const withLiveSession = (prev: PreparedSession, session: BucketSession, fetchedAt: number): PreparedSession => ({
   ...prev,
   playlistId: session.playlist_id,
   session,
-  fetchedAt: now,
+  fetchedAt,
 });

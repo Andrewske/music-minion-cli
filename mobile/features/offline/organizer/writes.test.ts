@@ -7,6 +7,7 @@ const deps = (reachable: boolean): Parameters<typeof writeMembership>[0] & { enq
   enqueue: vi.fn(async () => undefined),
   direct: vi.fn(async () => undefined),
   isReachable: () => reachable,
+  serverId: 'snap-srv',
 });
 
 describe('organizer write path', () => {
@@ -23,8 +24,8 @@ describe('organizer write path', () => {
     await expect(writeMembership(d, 'assign', session(), bucket('a'), 2)).resolves.toBe('outbox');
     await expect(writeMembership(d, 'unassign', session(), bucket('b', [4]), 4)).resolves.toBe('outbox');
     expect(d.enqueue.mock.calls).toEqual([
-      ['bucket.assign', { sessionId: 's1', bucketId: 'a', trackId: 2 }, ['session:s1', 'bucket:a']],
-      ['bucket.unassign', { sessionId: 's1', bucketId: 'b', trackId: 4 }, ['session:s1', 'bucket:b']],
+      ['bucket.assign', { sessionId: 's1', bucketId: 'a', trackId: 2 }, ['session:s1', 'bucket:a'], { serverId: 'snap-srv' }],
+      ['bucket.unassign', { sessionId: 's1', bucketId: 'b', trackId: 4 }, ['session:s1', 'bucket:b'], { serverId: 'snap-srv' }],
     ]);
     expect(d.direct).not.toHaveBeenCalled();
   });

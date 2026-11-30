@@ -214,7 +214,7 @@ describe('createDrainer', () => {
     await drainer.enqueue(assign('b'));
     release();
     expect(await flight).toEqual({ status: 'drained', sent: 2 });
-    expect(h.storage.current()).toEqual({ nextSeq: 3, entries: [] });
+    expect(h.storage.current()).toMatchObject({ nextSeq: 3, entries: [] });
   });
 
   it('backs off exponentially and honours the window unless forced', async () => {
@@ -371,5 +371,28 @@ describe('receipt horizon', () => {
 describe('backoffDelayMs', () => {
   it('doubles up to the cap', () => {
     expect([1, 2, 3, 4, 5].map((n) => backoffDelayMs(n, 1000, 8000))).toEqual([1000, 2000, 4000, 8000, 8000]);
+  });
+});
+
+describe('applied journal (drainer)', () => {
+  it('records applied outcomes durably and keeps them until acked', async () => {
+    const h = harness();
+    const drainer = createDrainer(h.deps);
+    await drainer.enqueue(assign('b1'));
+    await drainer.drain();
+    expect(h.storage.current().entries).toEqual([]);
+    expect(h.storage.current().applied?.map((r) => r.id)).toEqual(['id-1']);
+    // A "restart": a fresh drainer over the same file still sees the outcome.
+    expect((await createDrainer(h.deps).getLog()).applied?.map((r) => r.id)).toEqual(['id-1']);
+    await drainer.ackApplied(['id-1']);
+    expect(h.storage.current().applied).toEqual([]);
+  });
+
+  it('a conflict leaves no applied record', async () => {
+    const h = harness({ send: async (cmds) => cmds.map((c) => ({ id: c.id, status: 'conflict' as const })) });
+    const drainer = createDrainer(h.deps);
+    await drainer.enqueue(assign('b1'));
+    await drainer.drain();
+    expect(h.storage.current().applied ?? []).toEqual([]);
   });
 });

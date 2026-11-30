@@ -16,6 +16,7 @@ import { createOrganizerSnapshotStore } from '../features/offline/organizer/orga
 import type { TracksPage } from '../features/offline/snapshots/refresh';
 import { createSnapshotStore } from '../features/offline/snapshots/snapshotStore';
 import { deleteJsonFile, readJsonFile, writeJsonFile } from '../features/offline/storage/jsonFile';
+import { readForServer } from '../features/offline/storage/serverScope';
 
 export const useConnectivityStore = createConnectivityStore(AsyncStorage);
 
@@ -60,6 +61,20 @@ export const enqueueCommand = (
   opts?: EnqueueOptions,
 ): Promise<OutboxEntry> => outboxService.enqueue(kind, payload, entityKeys, opts);
 
+const knownServerId = (): string | null => useConnectivityStore.getState().knownServerId;
+
+/** Snapshot writers check freshness against the outbox file itself and ack the journal. */
+const journalDeps = {
+  getOutboxLog: () => outboxDrainer.getLog(),
+  ackApplied: (ids: readonly string[]) => outboxService.ackApplied(ids),
+};
+
+/**
+ * A prepared snapshot file of the known server, or null: snapshots stamped
+ * for another server are never read (their ids mean nothing here).
+ */
+export const readPreparedFile = (name: string): Promise<unknown> => readForServer(readJsonFile, knownServerId(), name);
+
 const fetchTracksPage = (playlistId: number, offset: number, limit: number): Promise<TracksPage> =>
   getDefaultApiClient().request<TracksPage>(`/playlists/${playlistId}/tracks?limit=${limit}&offset=${offset}`);
 
@@ -71,7 +86,9 @@ export const useSnapshotStore = createSnapshotStore({
   writeFile: writeJsonFile,
   deleteFile: deleteJsonFile,
   getServerId: currentServerId,
+  getKnownServerId: knownServerId,
   now: () => Date.now(),
+  ...journalDeps,
 });
 
 /** Prepared organizer sessions; read-only endpoints (never the create-or-resume POST). */
@@ -83,5 +100,7 @@ export const useOrganizerSnapshotStore = createOrganizerSnapshotStore({
   writeFile: writeJsonFile,
   deleteFile: deleteJsonFile,
   getServerId: currentServerId,
+  getKnownServerId: knownServerId,
   now: () => Date.now(),
+  ...journalDeps,
 });

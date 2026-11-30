@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ackApplied,
   appendEntry,
   applyServerResults,
   blockedIds,
@@ -59,7 +60,7 @@ describe('appendEntry', () => {
 
   it('does not reuse seqs after compaction', () => {
     const log = build([{ id: 'a', keys: ['k'] }]);
-    const done = compact(applyServerResults(markSent(log, ['a']), [{ id: 'a', status: 'applied' }]));
+    const done = compact(applyServerResults(markSent(log, ['a']), [{ id: 'a', status: 'applied' }]), new Date(0));
     const next = appendEntry(done, cmd(['k']), { id: 'b', now: NOW, serverId: 'srv' });
     expect(next.entries[0].seq).toBe(2);
   });
@@ -216,7 +217,7 @@ describe('compact / retry / discard', () => {
   ]);
 
   it('compaction drops done entries only', () => {
-    expect(ids(compact(log).entries)).toEqual(['b', 'c']);
+    expect(ids(compact(log, new Date(0)).entries)).toEqual(['b', 'c']);
   });
 
   it('reissue gives a conflict a new id, same payload and seq, pending again', () => {
@@ -311,5 +312,43 @@ describe('toCommand / unsettled', () => {
     ]);
     const log = applyServerResults(markSent(base, ['a']), [{ id: 'a', status: 'applied' }]);
     expect(ids(unsettled(log, 'srv'))).toEqual(['b']);
+  });
+});
+
+describe('applied journal', () => {
+  const sentAt = new Date('2026-11-30T11:00:00Z');
+  const sentLog = (kind: string): OutboxLog =>
+    markSent(appendEntry(EMPTY_LOG, cmd(['session:s'], kind), { id: 'a', now: NOW, serverId: 'srv' }), ['a'], sentAt);
+
+  it('moves applied journaled kinds into `applied` with their send window', () => {
+    const out = compact(applyServerResults(sentLog('bucket.assign'), [{ id: 'a', status: 'applied' }]), NOW);
+    expect(out.entries).toEqual([]);
+    expect(out.applied).toEqual([expect.objectContaining({
+      id: 'a', kind: 'bucket.assign', serverId: 'srv', firstSentAt: sentAt.toISOString(), appliedAt: NOW.toISOString(),
+    })]);
+  });
+
+  it('a duplicate counts as applied', () => {
+    const out = compact(applyServerResults(sentLog('comparison.record'), [{ id: 'a', status: 'duplicate' }]), NOW);
+    expect(out.applied?.map((r) => r.id)).toEqual(['a']);
+  });
+
+  it('does not journal kinds no snapshot reads back', () => {
+    const out = compact(applyServerResults(sentLog('play.record'), [{ id: 'a', status: 'applied' }]), NOW);
+    expect(out.applied ?? []).toEqual([]);
+  });
+
+  it('a discarded entry never reaches the journal', () => {
+    const conflicted = applyServerResults(sentLog('bucket.assign'), [{ id: 'a', status: 'conflict' }]);
+    const discarded = discardEntry(conflicted, 'a', 'srv').log;
+    expect(compact(discarded, NOW).applied ?? []).toEqual([]);
+  });
+
+  it('ack drops only the named records and keeps the rest', () => {
+    const two = compact(applyServerResults(markSent(build([{ id: 'a', keys: ['k'] }, { id: 'b', keys: ['k'] }]), ['a', 'b']), [
+      { id: 'a', status: 'applied' }, { id: 'b', status: 'applied' },
+    ]), NOW);
+    expect(ackApplied(two, ['a']).applied?.map((r) => r.id)).toEqual(['b']);
+    expect(ackApplied(two, ['zzz'])).toBe(two);
   });
 });

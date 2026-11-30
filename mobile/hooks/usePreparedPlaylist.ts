@@ -8,11 +8,11 @@ import { preparedPlaylistsPort } from '../features/local-player/dataLayerAdapter
 import {
   buildPlayFromRow, buildPreparedPlay, preparedTrackRows, type PlayMode, type PreparedPlay, type PreparedTrackRow,
 } from '../features/offline/prepared-playlists/preparedPlaylists';
-import { readJsonFile } from '../features/offline/storage/jsonFile';
 import { useLocalLibraryStore } from '../stores/localLibraryStore';
 import { playTracksLocally } from '../stores/localPlayer';
+import { readPreparedFile } from '../stores/offlineStores';
 
-const prepared = preparedPlaylistsPort(readJsonFile);
+const prepared = preparedPlaylistsPort(readPreparedFile);
 
 type LoadState = { readonly status: 'loading' } | { readonly status: 'missing' } | { readonly status: 'ready'; readonly tracks: readonly Track[] };
 

@@ -1,6 +1,6 @@
 /** Test fixtures for the offline organizer modules. */
 import type { Bucket, BucketSession } from '@music-minion/shared';
-import type { OutboxEntry, OutboxEntryState, OutboxLog } from '../outbox/outboxTypes';
+import type { AppliedRecord, OutboxEntry, OutboxEntryState, OutboxLog } from '../outbox/outboxTypes';
 
 export const bucket = (id: string, trackIds: number[] = [], linked: number | null = null): Bucket => ({
   id,
@@ -31,6 +31,7 @@ export const entry = (
   payload: unknown,
   state: OutboxEntryState = 'pending',
   id = `e${++seq}`,
+  entityKeys: readonly string[] = [],
 ): OutboxEntry => ({
   id,
   seq: ++seq,
@@ -41,13 +42,19 @@ export const entry = (
   schemaVersion: 1,
   attempts: 0,
   state,
-  entityKeys: [],
+  entityKeys,
 });
 
 export const assign = (bucketId: string, trackId: number, state: OutboxEntryState = 'pending', sessionId = 's1'): OutboxEntry =>
-  entry('bucket.assign', { sessionId, bucketId, trackId }, state);
+  entry('bucket.assign', { sessionId, bucketId, trackId }, state, undefined, [`session:${sessionId}`, `bucket:${bucketId}`]);
 
 export const unassign = (bucketId: string, trackId: number, state: OutboxEntryState = 'pending', sessionId = 's1'): OutboxEntry =>
-  entry('bucket.unassign', { sessionId, bucketId, trackId }, state);
+  entry('bucket.unassign', { sessionId, bucketId, trackId }, state, undefined, [`session:${sessionId}`, `bucket:${bucketId}`]);
+
+/** An applied-journal record for an organizer entry (server applied it inside [firstSentAt, appliedAt]). */
+export const appliedRecord = (e: OutboxEntry, firstSentAt: number, appliedAt: number): AppliedRecord => ({
+  id: e.id, seq: e.seq, kind: e.kind, payload: e.payload, entityKeys: e.entityKeys, serverId: e.serverId,
+  firstSentAt: new Date(firstSentAt).toISOString(), appliedAt: new Date(appliedAt).toISOString(),
+});
 
 export const log = (...entries: OutboxEntry[]): OutboxLog => ({ nextSeq: seq + 1, entries });

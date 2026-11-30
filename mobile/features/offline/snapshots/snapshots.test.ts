@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { fetchAllTracks, refreshSelected, type RefreshDeps, type TracksPage } from './refresh';
 import { prepareRows } from './prepareRows';
 import { createSnapshotStore } from './snapshotStore';
+import { serverScopedName } from '../storage/serverScope';
+import { EMPTY_LOG, type AppliedRecord, type OutboxLog } from '../outbox/outboxTypes';
 import {
   EMPTY_INDEX,
   INDEX_FILE,
@@ -54,6 +56,8 @@ const fakeDeps = (overrides: Partial<RefreshDeps> = {}): RefreshDeps & { files: 
       files.delete(name);
     }),
     now: () => 1000,
+    getOutboxLog: async () => EMPTY_LOG,
+    ackApplied: vi.fn(async () => undefined),
     ...overrides,
   };
 };
@@ -159,8 +163,16 @@ describe('derived views', () => {
   });
 });
 
-const storeWith = (serverId: string | null, deps = fakeDeps()) =>
-  ({ deps, store: createSnapshotStore({ ...deps, readFile: async (n: string) => deps.files.get(n) ?? null, getServerId: () => serverId }) });
+const S = (name: string, serverId = 'srv'): string => serverScopedName(serverId, name);
+
+type Deps = ReturnType<typeof fakeDeps>;
+const storeDeps = (deps: Deps, serverId: string | null, known: string | null = serverId) => ({
+  ...deps,
+  readFile: async (n: string) => deps.files.get(n) ?? null,
+  getServerId: () => serverId,
+  getKnownServerId: () => known,
+});
+const storeWith = (serverId: string | null, deps = fakeDeps()) => ({ deps, store: createSnapshotStore(storeDeps(deps, serverId)) });
 
 describe('snapshot store', () => {
   it('refresh is a no-op offline', async () => {
@@ -173,8 +185,8 @@ describe('snapshot store', () => {
   it('refresh persists the index; hydrate reads it back', async () => {
     const { store, deps } = storeWith('srv');
     await store.getState().refresh();
-    expect(deps.files.get(INDEX_FILE)).toMatchObject({ selection: [2, 4, 3] });
-    const again = createSnapshotStore({ ...deps, readFile: async (n: string) => deps.files.get(n) ?? null, getServerId: () => null });
+    expect(deps.files.get(S(INDEX_FILE))).toMatchObject({ selection: [2, 4, 3] });
+    const again = createSnapshotStore(storeDeps(deps, null, 'srv'));
     await again.getState().hydrate();
     expect(again.getState().index.selection).toEqual([2, 4, 3]);
   });
@@ -187,7 +199,7 @@ describe('snapshot store', () => {
     expect(Object.keys(store.getState().index.meta)).toEqual(['1']);
     await store.getState().toggle(1, PLAYLISTS);
     expect(store.getState().index.meta).toEqual({});
-    expect(deps.files.has(playlistFile(1))).toBe(false);
+    expect(deps.files.has(S(playlistFile(1)))).toBe(false);
   });
 
   it('a refresh requested mid-run is replayed after it', async () => {
@@ -203,5 +215,83 @@ describe('snapshot store', () => {
     await first;
     expect(deps.listPlaylists).toHaveBeenCalledTimes(1);
     expect(deps.fetchTracksPage).toHaveBeenCalledTimes(6);
+  });
+});
+
+describe('per-server snapshots', () => {
+  it('writes every file under the server it came from', async () => {
+    const { store, deps } = storeWith('srv');
+    await store.getState().refresh([2]);
+    expect(deps.files.get(S(playlistFile(2)))).toMatchObject({ serverId: 'srv' });
+    expect(deps.files.get(S(comparisonFile(2)))).toMatchObject({ serverId: 'srv' });
+    expect(deps.files.has(playlistFile(2))).toBe(false);
+  });
+
+  it("another server never sees the first server's snapshots", async () => {
+    const { store, deps } = storeWith('srv');
+    await store.getState().refresh();
+    const other = createSnapshotStore(storeDeps(deps, null, 'other'));
+    await other.getState().hydrate();
+    expect(other.getState().serverId).toBe('other');
+    expect(other.getState().index).toEqual(EMPTY_INDEX);
+    await other.getState().showServer('srv');
+    expect(other.getState().index.selection).toEqual([2, 4, 3]);
+  });
+
+  it('migrates legacy unscoped files to the server stamped in their meta', async () => {
+    const deps = fakeDeps();
+    const meta = { playlistId: 2, name: 'P2', serverId: 'old', fetchedAt: 5, relpaths: [] };
+    deps.files.set(INDEX_FILE, { ...EMPTY_INDEX, selection: [2], meta: { '2': meta } });
+    deps.files.set(playlistFile(2), { playlistId: 2, serverId: 'old', tracks: [] });
+    deps.files.set(comparisonFile(2), { playlistId: 2, serverId: 'old' });
+    const store = createSnapshotStore(storeDeps(deps, null, 'old'));
+    await store.getState().hydrate();
+    expect([...deps.files.keys()].sort()).toEqual([S(comparisonFile(2), 'old'), S(INDEX_FILE, 'old'), S(playlistFile(2), 'old')].sort());
+    expect(store.getState().index).toEqual({ ...EMPTY_INDEX, selection: [2], meta: { '2': meta } });
+  });
+});
+
+describe('comparison snapshot freshness', () => {
+  const applied = (id: string, firstSent: number, at: number): AppliedRecord => ({
+    id, seq: 1, kind: 'comparison.record', payload: {}, entityKeys: ['playlist:2'], serverId: 'srv',
+    firstSentAt: new Date(firstSent).toISOString(), appliedAt: new Date(at).toISOString(),
+  });
+  const withLog = (log: OutboxLog, clock: number[]): Deps => {
+    const ticks = [...clock];
+    return fakeDeps({ getOutboxLog: async () => log, now: () => ticks.shift() ?? 9999 });
+  };
+
+  it('keeps the old comparison file when a vote landed while it was fetched', async () => {
+    const deps = withLog({ ...EMPTY_LOG, applied: [applied('v1', 900, 1050)] }, [1000, 1100]);
+    deps.files.set(comparisonFile(2), { old: true });
+    const { errors } = await refreshSelected(deps, { ...EMPTY_INDEX, selection: [2] }, 'srv');
+    expect(deps.files.get(comparisonFile(2))).toEqual({ old: true });
+    expect(errors[2]).toMatch(/comparison data kept/);
+    expect(deps.ackApplied).not.toHaveBeenCalled();
+  });
+
+  it('keeps it while a vote for the playlist is still in flight', async () => {
+    const sent = { id: 'e1', seq: 3, kind: 'comparison.record', payload: {}, createdAt: new Date(0).toISOString(), serverId: 'srv',
+      schemaVersion: 1, attempts: 1, state: 'sent' as const, entityKeys: ['playlist:2'], firstSentAt: new Date(500).toISOString() };
+    const deps = withLog({ ...EMPTY_LOG, entries: [sent] }, [1000, 1100]);
+    const { errors } = await refreshSelected(deps, { ...EMPTY_INDEX, selection: [2] }, 'srv');
+    expect(deps.files.has(comparisonFile(2))).toBe(false);
+    expect(errors[2]).toMatch(/in flight/);
+  });
+
+  it('writes and acks votes applied before the fetch started', async () => {
+    const deps = withLog({ ...EMPTY_LOG, applied: [applied('v1', 100, 200)] }, [1000, 1100]);
+    const { errors } = await refreshSelected(deps, { ...EMPTY_INDEX, selection: [2] }, 'srv');
+    expect(errors).toEqual({});
+    expect(deps.files.get(comparisonFile(2))).toMatchObject({ fetchedAt: 1100 });
+    expect(deps.ackApplied).toHaveBeenCalledWith(['v1']);
+  });
+});
+
+describe('parseStoredComparison', () => {
+  it('returns the snapshot with its server stamp, and refuses an unstamped file', async () => {
+    const { parseStoredComparison } = await import('./refresh');
+    expect(parseStoredComparison({ ...wireComparison(2), serverId: 'srv' }, 2).serverId).toBe('srv');
+    expect(() => parseStoredComparison(wireComparison(2), 2)).toThrow(/server_id/);
   });
 });

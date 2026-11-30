@@ -2,34 +2,49 @@
  * Zustand store over the prepared snapshots: the persisted selection + meta
  * index, refresh state and per-playlist errors. Refreshes are single-flight
  * and need a reachable server (its server_id stamps every snapshot).
+ *
+ * Files are per server (storage/serverScope.ts): the store holds the index of
+ * one server (`serverId`), the known server at hydrate, switched when a
+ * refresh runs against another one. Legacy unscoped files migrate on hydrate.
  */
 import { create } from 'zustand';
 import type { StoreApi, UseBoundStore } from 'zustand';
+import { migrateLegacy, scopedFiles, type MigrationSpec, type RawFiles } from '../storage/serverScope';
 import { refreshSelected, type RefreshDeps } from './refresh';
 import {
   EMPTY_INDEX,
   INDEX_FILE,
   SNAPSHOT_SCHEMA_VERSION,
+  comparisonFile,
   defaultSelection,
+  playlistFile,
   toggleSelection,
   withSelection,
   type PlaylistSummary,
   type SnapshotIndex,
+  type SnapshotMeta,
 } from './snapshots';
 
 export interface SnapshotStoreDeps extends RefreshDeps {
   readonly readFile: (name: string) => Promise<unknown>;
   /** Reachable server_id, or null (offline / unvalidated). */
   readonly getServerId: () => string | null;
+  /** Last validated server_id (persisted), or null before the first probe ever. */
+  readonly getKnownServerId: () => string | null;
 }
 
 export interface SnapshotStore {
+  /** The index of `serverId` (EMPTY_INDEX when none). */
   readonly index: SnapshotIndex;
+  /** Server whose snapshots `index` lists; null when no server is known yet. */
+  readonly serverId: string | null;
   readonly hydrated: boolean;
   readonly refreshing: boolean;
   readonly errors: Readonly<Record<number, string>>;
   readonly lastError: string | null;
   readonly hydrate: () => Promise<void>;
+  /** Show `serverId`'s snapshots (loads its index). No-op when already shown. */
+  readonly showServer: (serverId: string | null) => Promise<void>;
   /** Refresh selected snapshots (or only `ids`). No-op while offline. */
   readonly refresh: (ids?: readonly number[]) => Promise<void>;
   /** `playlists` supplies the default selection if none was saved yet. */
@@ -49,73 +64,105 @@ export const parseIndex = (raw: unknown): SnapshotIndex => {
   return { schemaVersion: SNAPSHOT_SCHEMA_VERSION, selection, meta: raw.meta as SnapshotIndex['meta'] };
 };
 
-const saveIndex = async (deps: SnapshotStoreDeps, set: Set, index: SnapshotIndex): Promise<void> => {
-  set({ index });
-  try {
-    await deps.writeFile(INDEX_FILE, index);
-  } catch (err) {
-    set({ lastError: `Saving ${INDEX_FILE} failed: ${errorText(err)}` });
-  }
+export const PLAYLIST_MIGRATION: MigrationSpec<SnapshotMeta> = {
+  indexFile: INDEX_FILE,
+  parse: parseIndex,
+  filesOf: (_key, m) => [playlistFile(m.playlistId), comparisonFile(m.playlistId)],
+  build: (selection, meta) => ({ ...EMPTY_INDEX, selection: selection?.filter((x) => typeof x === 'number') ?? null, meta }),
 };
 
-/** A refresh requested mid-run is replayed (as a full refresh) when the run ends. */
-interface RefreshCell {
-  rerun: boolean;
+interface Ctx {
+  readonly deps: SnapshotStoreDeps;
+  readonly set: Set;
+  readonly get: Get;
+  readonly cell: { rerun: boolean };
 }
 
-const refreshOnce = async (deps: SnapshotStoreDeps, set: Set, get: Get, serverId: string, ids?: readonly number[]): Promise<void> => {
+const raw = (deps: SnapshotStoreDeps): RawFiles => ({ readFile: deps.readFile, writeFile: deps.writeFile, deleteFile: deps.deleteFile });
+
+const saveIndex = async (ctx: Ctx, serverId: string, index: SnapshotIndex): Promise<void> => {
+  ctx.set({ index });
   try {
-    const { index, errors } = await refreshSelected(deps, get().index, serverId, ids);
-    // Keep a selection toggled while the fetch ran; the next run prunes/fetches for it.
-    await saveIndex(deps, set, { ...index, selection: get().index.selection ?? index.selection });
-    set((s) => ({ errors: ids ? { ...s.errors, ...errors } : errors }));
+    await scopedFiles(raw(ctx.deps), serverId).writeFile(INDEX_FILE, index);
   } catch (err) {
-    set({ lastError: `Refreshing offline snapshots failed: ${errorText(err)}` });
+    ctx.set({ lastError: `Saving ${INDEX_FILE} failed: ${errorText(err)}` });
   }
 };
 
-const runRefresh = async (deps: SnapshotStoreDeps, set: Set, get: Get, cell: RefreshCell, ids?: readonly number[]): Promise<void> => {
-  const serverId = deps.getServerId();
-  if (serverId === null) return;
-  if (get().refreshing) {
-    cell.rerun = true;
+const runUseServer = async (ctx: Ctx, serverId: string | null): Promise<void> => {
+  if (ctx.get().serverId === serverId && ctx.get().hydrated) return;
+  if (serverId === null) {
+    ctx.set({ serverId: null, index: EMPTY_INDEX, errors: {} });
     return;
   }
-  set({ refreshing: true, lastError: null });
-  await refreshOnce(deps, set, get, serverId, ids);
-  set({ refreshing: false });
-  if (cell.rerun) {
-    cell.rerun = false;
-    await runRefresh(deps, set, get, cell);
+  const index = parseIndex(await scopedFiles(raw(ctx.deps), serverId).readFile(INDEX_FILE));
+  ctx.set({ serverId, index, errors: {} });
+};
+
+/** Refresh deps whose file writes land in `serverId`'s namespace. */
+const scopedDeps = (deps: SnapshotStoreDeps, serverId: string): RefreshDeps => ({ ...deps, ...scopedFiles(raw(deps), serverId) });
+
+const refreshOnce = async (ctx: Ctx, serverId: string, ids?: readonly number[]): Promise<void> => {
+  try {
+    await runUseServer(ctx, serverId);
+    const { index, errors } = await refreshSelected(scopedDeps(ctx.deps, serverId), ctx.get().index, serverId, ids);
+    // Keep a selection toggled while the fetch ran; the next run prunes/fetches for it.
+    await saveIndex(ctx, serverId, { ...index, selection: ctx.get().index.selection ?? index.selection });
+    ctx.set((s) => ({ errors: ids ? { ...s.errors, ...errors } : errors }));
+  } catch (err) {
+    ctx.set({ lastError: `Refreshing offline snapshots failed: ${errorText(err)}` });
   }
 };
 
-const runToggle = async (deps: SnapshotStoreDeps, set: Set, get: Get, id: number, playlists: readonly PlaylistSummary[]): Promise<void> => {
-  const current = get().index.selection ?? defaultSelection(playlists);
+const runRefresh = async (ctx: Ctx, ids?: readonly number[]): Promise<void> => {
+  const serverId = ctx.deps.getServerId();
+  if (serverId === null) return;
+  if (ctx.get().refreshing) {
+    ctx.cell.rerun = true;
+    return;
+  }
+  ctx.set({ refreshing: true, lastError: null });
+  await refreshOnce(ctx, serverId, ids);
+  ctx.set({ refreshing: false });
+  if (ctx.cell.rerun) {
+    ctx.cell.rerun = false;
+    await runRefresh(ctx);
+  }
+};
+
+const runToggle = async (ctx: Ctx, id: number, playlists: readonly PlaylistSummary[]): Promise<void> => {
+  const serverId = ctx.get().serverId ?? ctx.deps.getServerId();
+  if (serverId === null) return;
+  const current = ctx.get().index.selection ?? defaultSelection(playlists);
   const next = toggleSelection(current, id);
-  await saveIndex(deps, set, withSelection(get().index, next));
-  if (next.includes(id)) await get().refresh([id]);
-  else await get().refresh([]); // prunes the removed playlist's files
+  await saveIndex(ctx, serverId, withSelection(ctx.get().index, next));
+  await runRefresh(ctx, next.includes(id) ? [id] : []); // [] prunes the removed playlist's files
+};
+
+const runHydrate = async (ctx: Ctx): Promise<void> => {
+  if (ctx.get().hydrated) return;
+  try {
+    await migrateLegacy(raw(ctx.deps), PLAYLIST_MIGRATION);
+    await runUseServer(ctx, ctx.deps.getKnownServerId());
+  } catch (err) {
+    ctx.set({ lastError: `Loading ${INDEX_FILE} failed: ${errorText(err)}` });
+  }
+  ctx.set({ hydrated: true });
 };
 
 export const createSnapshotStore = (deps: SnapshotStoreDeps): UseBoundStore<StoreApi<SnapshotStore>> =>
   create<SnapshotStore>()((set, get) => {
-    const cell: RefreshCell = { rerun: false };
+    const ctx: Ctx = { deps, set, get, cell: { rerun: false } };
     return {
       index: EMPTY_INDEX,
+      serverId: null,
       hydrated: false,
       refreshing: false,
       errors: {},
       lastError: null,
-      hydrate: async () => {
-        if (get().hydrated) return;
-        try {
-          set({ index: parseIndex(await deps.readFile(INDEX_FILE)), hydrated: true });
-        } catch (err) {
-          set({ hydrated: true, lastError: `Loading ${INDEX_FILE} failed: ${errorText(err)}` });
-        }
-      },
-      refresh: (ids) => runRefresh(deps, set, get, cell, ids),
-      toggle: (id, playlists) => runToggle(deps, set, get, id, playlists),
+      hydrate: () => runHydrate(ctx),
+      showServer: (serverId) => runUseServer(ctx, serverId),
+      refresh: (ids) => runRefresh(ctx, ids),
+      toggle: (id, playlists) => runToggle(ctx, id, playlists),
     };
   });

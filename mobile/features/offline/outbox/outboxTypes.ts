@@ -46,10 +46,44 @@ export interface OutboxEntry {
   readonly entityKeys: readonly string[];
 }
 
+/**
+ * Applied journal: a command the server confirmed (applied / duplicate),
+ * moved here by compaction in the same atomic log write. It stays until the
+ * snapshot that shows its entity has incorporated it and acks it
+ * (`ackApplied`): success is never inferred from an entry disappearing, and
+ * a crash between compaction and the snapshot write loses nothing.
+ * Only `JOURNALED_KINDS` are kept; nothing else reads the others back.
+ */
+export interface AppliedRecord {
+  readonly id: string;
+  readonly seq: number;
+  readonly kind: string;
+  readonly payload: unknown;
+  readonly entityKeys: readonly string[];
+  readonly serverId: string;
+  /** ISO: the server applied it no earlier than this (first send). */
+  readonly firstSentAt: string;
+  /** ISO: client time the result was recorded; the server applied it no later. */
+  readonly appliedAt: string;
+}
+
 export interface OutboxLog {
   readonly nextSeq: number;
   readonly entries: readonly OutboxEntry[];
+  /** Unacked applied outcomes, oldest first. Absent = empty (older files). */
+  readonly applied?: readonly AppliedRecord[];
 }
+
+/** Kinds whose applied outcomes prepared snapshots must fold in (comparisons, organizer). */
+export const JOURNALED_KINDS: ReadonlySet<string> = new Set([
+  'comparison.record',
+  'comparison.undo',
+  'bucket.assign',
+  'bucket.unassign',
+]);
+
+/** Oldest records drop past this, so a journal nobody acks (entity not prepared) stays bounded. */
+export const APPLIED_JOURNAL_CAP = 2000;
 
 /** What the UI hands the outbox; the rest is filled in by `appendEntry`. */
 export interface OutboxCommandInput {

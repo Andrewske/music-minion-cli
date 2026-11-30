@@ -1,7 +1,10 @@
 import {
   DEFAULT_SCHEMA_VERSION,
   STALE_SENT_AFTER_MS,
+  APPLIED_JOURNAL_CAP,
+  JOURNALED_KINDS,
   type AppendContext,
+  type AppliedRecord,
   type CommandResult,
   type CommandResultStatus,
   type OutboxCommand,
@@ -167,11 +170,38 @@ export const applyServerResults = (log: OutboxLog, results: readonly CommandResu
 export const noteSendError = (log: OutboxLog, ids: readonly string[], error: string): OutboxLog =>
   mapEntries(log, new Set(ids), (e) => ({ ...e, lastError: error }));
 
-/** Drop applied entries. `nextSeq` is kept so seqs are never reused. */
-export const compact = (log: OutboxLog): OutboxLog => ({
-  ...log,
-  entries: log.entries.filter((e) => e.state !== 'done'),
+export const appliedOf = (log: OutboxLog): readonly AppliedRecord[] => log.applied ?? [];
+
+const toApplied = (e: OutboxEntry, now: Date): AppliedRecord => ({
+  id: e.id,
+  seq: e.seq,
+  kind: e.kind,
+  payload: e.payload,
+  entityKeys: e.entityKeys,
+  serverId: e.serverId,
+  firstSentAt: e.firstSentAt ?? e.createdAt,
+  appliedAt: now.toISOString(),
 });
+
+/**
+ * Drop applied entries; journaled kinds move to `applied` in the same write.
+ * `nextSeq` is kept so seqs are never reused.
+ */
+export const compact = (log: OutboxLog, now: Date): OutboxLog => {
+  const done = log.entries.filter((e) => e.state === 'done');
+  if (done.length === 0) return log;
+  const journaled = done.filter((e) => JOURNALED_KINDS.has(e.kind)).map((e) => toApplied(e, now));
+  const applied = [...appliedOf(log), ...journaled].slice(-APPLIED_JOURNAL_CAP);
+  return { ...log, entries: log.entries.filter((e) => e.state !== 'done'), applied };
+};
+
+/** A snapshot writer incorporated these outcomes: drop them from the journal. */
+export const ackApplied = (log: OutboxLog, ids: readonly string[]): OutboxLog => {
+  const drop = new Set(ids);
+  const applied = appliedOf(log);
+  if (!applied.some((r) => drop.has(r.id))) return log;
+  return { ...log, applied: applied.filter((r) => !drop.has(r.id)) };
+};
 
 const REISSUABLE: ReadonlySet<OutboxEntryState> = new Set(['conflict', 'failed', 'stale']);
 

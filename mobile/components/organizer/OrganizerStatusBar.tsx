@@ -14,10 +14,12 @@ interface OrganizerStatusBarProps {
   asOf: number | null;
   pending: number;
   conflicts: number;
+  /** An action is waiting for this session's changes to reach the server. */
+  syncing?: boolean;
 }
 
-function statusText({ reachable, asOf, pending }: OrganizerStatusBarProps): string | null {
-  const waiting = pending > 0 ? `${pending} waiting to sync` : null;
+function statusText({ reachable, asOf, pending, syncing }: OrganizerStatusBarProps): string | null {
+  const waiting = syncing ? `Syncing ${pending} change${pending === 1 ? '' : 's'}…` : pending > 0 ? `${pending} waiting to sync` : null;
   if (reachable) return waiting;
   const age = asOf ? `prepared ${formatIndexedAgo(asOf, Date.now())}` : 'prepared copy';
   return ['Offline', age, waiting].filter(Boolean).join(' · ');

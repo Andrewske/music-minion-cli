@@ -5,7 +5,7 @@
  */
 import { readJsonFile, writeJsonFile } from '../storage/jsonFile';
 import type { OutboxStorage } from './drainer';
-import { EMPTY_LOG, type OutboxEntry, type OutboxLog } from './outboxTypes';
+import { EMPTY_LOG, type AppliedRecord, type OutboxEntry, type OutboxLog } from './outboxTypes';
 
 export const OUTBOX_FILENAME = 'outbox.json';
 
@@ -20,6 +20,10 @@ const isEntry = (v: unknown): v is OutboxEntry =>
   typeof v.state === 'string' &&
   Array.isArray(v.entityKeys);
 
+const isApplied = (v: unknown): v is AppliedRecord =>
+  isRecord(v) && typeof v.id === 'string' && typeof v.kind === 'string' && typeof v.serverId === 'string' &&
+  typeof v.appliedAt === 'string' && typeof v.firstSentAt === 'string' && Array.isArray(v.entityKeys);
+
 /**
  * Validate a stored log. Unlike the library index, an outbox can't be rebuilt,
  * so a malformed file throws (the drainer then fails loudly) instead of being
@@ -32,7 +36,9 @@ export const parseStoredLog = (raw: unknown): OutboxLog => {
   }
   const bad = raw.entries.findIndex((e) => !isEntry(e));
   if (bad >= 0) throw new Error(`outbox file ${OUTBOX_FILENAME}: entry ${bad} is malformed`);
-  return { nextSeq: raw.nextSeq, entries: raw.entries as OutboxEntry[] };
+  const entries = raw.entries as OutboxEntry[];
+  if (!Array.isArray(raw.applied)) return { nextSeq: raw.nextSeq, entries };
+  return { nextSeq: raw.nextSeq, entries, applied: raw.applied.filter(isApplied) };
 };
 
 export const createFileOutboxStorage = (filename: string = OUTBOX_FILENAME): OutboxStorage => ({

@@ -81,6 +81,8 @@ export interface OutboxService {
   /** `discardIssue` as a boolean, for undo flows. */
   readonly discard: (id: string) => Promise<boolean>;
   readonly reload: () => Promise<void>;
+  /** Snapshot writers ack applied-journal records once their file shows them. */
+  readonly ackApplied: (ids: readonly string[]) => Promise<void>;
 }
 
 export interface OutboxServiceDeps {
@@ -172,5 +174,10 @@ export const createOutboxService = (deps: OutboxServiceDeps): OutboxService => {
     discardIssue: (id) => discardIssue(ctx, id),
     discard: async (id) => (await discardIssue(ctx, id)).removed,
     reload: () => reload(ctx),
+    ackApplied: async (ids) => {
+      if (ids.length === 0) return;
+      await ctx.deps.drainer.ackApplied(ids);
+      await reload(ctx);
+    },
   };
 };

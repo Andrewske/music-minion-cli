@@ -1,4 +1,5 @@
 import {
+  ackApplied,
   appendEntry,
   applyServerResults,
   compact,
@@ -75,6 +76,8 @@ export interface Drainer {
   /** conflict/failed/stale entry -> pending under a new id. False when not reissuable. */
   readonly reissue: (id: string) => Promise<boolean>;
   readonly discard: (id: string) => Promise<DiscardResult>;
+  /** Drop applied-journal records a snapshot has incorporated. */
+  readonly ackApplied: (ids: readonly string[]) => Promise<void>;
   /** Read-only: never rewrites the file. */
   readonly getLog: () => Promise<OutboxLog>;
 }
@@ -163,7 +166,7 @@ const recordResults = (rt: Runtime, results: readonly CommandResult[]): Promise<
   rt.withLog((log) => {
     const sentIds = new Set(log.entries.filter((e) => e.state === 'sent').map((e) => e.id));
     const settled = results.filter((r) => sentIds.has(r.id) && !RETRY_LATER.has(r.status)).length;
-    return { log: compact(applyServerResults(log, results)), value: settled };
+    return { log: compact(applyServerResults(log, results), rt.deps.now()), value: settled };
   });
 
 const recordError = async (rt: Runtime, ids: readonly string[], error: string): Promise<BatchOutcome> => {
@@ -299,6 +302,7 @@ export const createDrainer = (deps: DrainerDeps): Drainer => {
     drain: (opts) => drainOnce(rt, opts?.force ?? false),
     reissue: (id) => reissue(rt, id),
     discard: (id) => discard(rt, id),
+    ackApplied: (ids) => rt.withLog((log) => ({ log: ackApplied(log, ids), value: undefined })),
     getLog: () => rt.readLog(),
   };
 };

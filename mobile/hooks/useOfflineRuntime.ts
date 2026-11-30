@@ -6,7 +6,10 @@
  * - points React Query's onlineManager at apiReachable (not NetInfo);
  * - drains the outbox on start, on offline -> online, and on foreground;
  * - refreshes the prepared snapshots (playlists + organizer sessions) on
- *   start and on reconnect.
+ *   reconnect, after the drain (snapshot writers also reject a fetch that
+ *   raced a write: appliedJournal.judgeFetch);
+ * - folds the outbox's applied journal into prepared organizer sessions;
+ * - shows the snapshots of the known server only.
  */
 import { useEffect } from 'react';
 import { AppState } from 'react-native';
@@ -20,7 +23,8 @@ import {
   type ProbeResult,
   type WsStatus,
 } from '../features/offline/connectivity/connectivity';
-import { settledOps } from '../features/offline/organizer/projection';
+import { newlyApplied } from '../features/offline/outbox/appliedJournal';
+import { drainThenRefresh } from '../features/offline/snapshots/reconnect';
 import { outboxService, useConnectivityStore, useOrganizerSnapshotStore, useOutboxStore, useSnapshotStore } from '../stores/offlineStores';
 
 const PROBE_TIMEOUT_MS = 5000;
@@ -66,22 +70,37 @@ function bindOnlineManager(): void {
   });
 }
 
-function onReconnect(): void {
-  void outboxService.drain(true);
-  void useSnapshotStore.getState().refresh();
-  void useOrganizerSnapshotStore.getState().refresh();
+/** Drain first, so the refreshed snapshots already show this phone's writes. */
+function onReconnect(): Promise<void> {
+  return drainThenRefresh(() => outboxService.drain(true), [
+    () => useSnapshotStore.getState().refresh(),
+    () => useOrganizerSnapshotStore.getState().refresh(),
+  ]);
 }
 
-/** Applied organizer commands leave the outbox: fold them into the prepared sessions. */
-function foldSettledOrganizerOps(): () => void {
+const ORGANIZER_KINDS: ReadonlySet<string> = new Set(['bucket.assign', 'bucket.unassign']);
+
+/** New applied organizer outcomes fold into the prepared sessions (acked once on disk). */
+function foldAppliedOrganizerOps(): () => void {
   return useOutboxStore.subscribe((next, prev) => {
-    const ops = settledOps(prev.log, next.log, null);
-    if (ops.length > 0) void useOrganizerSnapshotStore.getState().foldSettled(ops);
+    if (newlyApplied(prev.log, next.log).some((r) => ORGANIZER_KINDS.has(r.kind))) void useOrganizerSnapshotStore.getState().foldApplied();
   });
 }
 
+/** Snapshots are per server: follow the validated identity. */
+function followKnownServer(): () => void {
+  return useConnectivityStore.subscribe((next, prev) => {
+    if (next.knownServerId === prev.knownServerId) return;
+    void useSnapshotStore.getState().showServer(next.knownServerId);
+    void useOrganizerSnapshotStore.getState().showServer(next.knownServerId);
+  });
+}
+
+/** Connectivity first: the snapshot stores open the known server's files. */
 async function startUp(): Promise<void> {
-  await Promise.all([useConnectivityStore.getState().hydrate(), useSnapshotStore.getState().hydrate(), useOrganizerSnapshotStore.getState().hydrate(), outboxService.reload()]);
+  await useConnectivityStore.getState().hydrate();
+  await Promise.all([useSnapshotStore.getState().hydrate(), useOrganizerSnapshotStore.getState().hydrate(), outboxService.reload()]);
+  await useOrganizerSnapshotStore.getState().foldApplied(); // outcomes recorded before a crash/restart
   void outboxService.drain();
 }
 
@@ -89,11 +108,12 @@ export function useOfflineRuntime(serverUrl: string | null, wsStatus: WsStatus):
   useEffect(() => {
     bindOnlineManager();
     void startUp();
-    const unfold = foldSettledOrganizerOps();
+    const unfold = foldAppliedOrganizerOps();
+    const unfollow = followKnownServer();
     const unsub = useConnectivityStore.subscribe((next, prev) => {
-      if (becameReachable(prev, next)) onReconnect();
+      if (becameReachable(prev, next)) void onReconnect();
     });
-    return () => { unfold(); unsub(); };
+    return () => { unfold(); unfollow(); unsub(); };
   }, []);
 
   useEffect(() => {

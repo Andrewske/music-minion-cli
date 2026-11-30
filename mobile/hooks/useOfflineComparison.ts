@@ -19,11 +19,10 @@ import {
   undoStep,
 } from '../features/comparison/offlineComparison';
 import type { OfflinePairResult, SessionVote } from '../features/comparison/offlineComparison';
-import { parseComparisonSnapshot } from '../features/offline/snapshots/refresh';
+import { parseStoredComparison } from '../features/offline/snapshots/refresh';
 import { comparisonFile } from '../features/offline/snapshots/snapshots';
 import type { WireComparisonSnapshot } from '../features/offline/snapshots/snapshots';
-import { readJsonFile } from '../features/offline/storage/jsonFile';
-import { enqueueCommand, outboxService, useOutboxStore } from '../stores/offlineStores';
+import { enqueueCommand, outboxService, readPreparedFile, useOutboxStore } from '../stores/offlineStores';
 import { useLocalLibraryStore } from '../stores/localLibraryStore';
 
 export type OfflineSessionState =
@@ -32,6 +31,8 @@ export type OfflineSessionState =
   | {
       readonly status: 'ready';
       readonly snapshot: WireComparisonSnapshot;
+      /** Server the snapshot came from: votes are stamped with it, never another one. */
+      readonly serverId: string;
       readonly onDevice: ReadonlySet<number>;
       readonly votes: readonly SessionVote[];
       readonly result: OfflinePairResult;
@@ -55,7 +56,7 @@ const pickFor = (playlistId: number, s: Omit<Ready, 'status' | 'result'>): Ready
   ...s,
   result: nextOfflinePair({
     snapshot: s.snapshot,
-    pending: pendingForProjection(useOutboxStore.getState().log, playlistId, s.votes),
+    pending: pendingForProjection(useOutboxStore.getState().log, playlistId, s.votes, s.serverId),
     onDevice: s.onDevice,
     rng: Math.random,
   }),
@@ -63,10 +64,11 @@ const pickFor = (playlistId: number, s: Omit<Ready, 'status' | 'result'>): Ready
 
 async function loadSession(playlistId: number): Promise<OfflineSessionState> {
   try {
-    const snapshot = parseComparisonSnapshot(await readJsonFile(comparisonFile(playlistId)), playlistId);
+    // readPreparedFile returns only files stamped for the known server.
+    const { snapshot, serverId } = parseStoredComparison(await readPreparedFile(comparisonFile(playlistId)), playlistId);
     await useLocalLibraryStore.getState().hydrate().catch(() => undefined);
     const onDevice = onDeviceIds(snapshot, useLocalLibraryStore.getState().lookup);
-    return pickFor(playlistId, { snapshot, onDevice, votes: [] });
+    return pickFor(playlistId, { snapshot, serverId, onDevice, votes: [] });
   } catch (err) {
     return { status: 'error', message: `No prepared comparison data for this playlist (${errorText(err)}). Prepare it while online.` };
   }
@@ -76,7 +78,7 @@ async function castVote(playlistId: number, s: Ready, winnerId: number): Promise
   if (s.result.kind !== 'pair') return s;
   const pair = s.result.pair;
   const payload = recordPayload(playlistId, pair, winnerId, new Date());
-  const entry = await enqueueCommand(RECORD_KIND, payload, playlistEntityKeys(playlistId));
+  const entry = await enqueueCommand(RECORD_KIND, payload, playlistEntityKeys(playlistId), { serverId: s.serverId });
   const comparison = { playlistId, trackAId: payload.trackAId, trackBId: payload.trackBId, winnerId };
   return pickFor(playlistId, { ...s, votes: [...s.votes, { commandId: entry.id, comparison, pair }] });
 }
@@ -87,7 +89,7 @@ async function undoLast(playlistId: number, s: Ready): Promise<Ready> {
   if (!last) return s;
   const step = undoStep(useOutboxStore.getState().log, last);
   const discarded = step.kind === 'discard' && (await outboxService.discard(step.commandId));
-  if (!discarded) await enqueueCommand(UNDO_KIND, { playlistId, commandId: last.commandId }, playlistEntityKeys(playlistId));
+  if (!discarded) await enqueueCommand(UNDO_KIND, { playlistId, commandId: last.commandId }, playlistEntityKeys(playlistId), { serverId: s.serverId });
   return { ...s, votes: s.votes.slice(0, -1), result: { kind: 'pair', pair: last.pair } };
 }
 
