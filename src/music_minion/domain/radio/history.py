@@ -58,12 +58,16 @@ def should_skip_duplicate_play(
 
 
 def _get_last_play(conn, track_id: int) -> Optional[tuple[int, datetime]]:
-    """Return (history_id, started_at) of the most recent play of a track, or None."""
+    """(history_id, started_at) of the track's most recent LIVE play, or None.
+
+    Imported plays (recorded on the phone) are skipped: reusing one as a live
+    history id would let end_play() overwrite its real end time and duration.
+    """
     cursor = conn.execute(
         """
         SELECT id, started_at
         FROM radio_history
-        WHERE track_id = ?
+        WHERE track_id = ? AND imported = 0
         ORDER BY started_at DESC, id DESC
         LIMIT 1
         """,
@@ -117,22 +121,32 @@ def start_play(
         return cursor.lastrowid
 
 
-def end_play(history_id: int, duration_ms: int, reason: str = "skip") -> None:
-    """Update history entry with end time, listening duration, and end reason.
+def end_play(
+    history_id: int,
+    duration_ms: int,
+    reason: str = "skip",
+    ended_at: datetime | None = None,
+) -> None:
+    """Close a live history entry with end time, listening duration and reason.
 
     Args:
         history_id: ID of the history entry to close
         duration_ms: Total time spent listening in milliseconds (accounts for seeking)
-        reason: Why playback ended - 'skip', 'completed', or 'new_play'
+        reason: Why playback ended - 'skip', 'completed', 'new_play', ...
+        ended_at: When it ended (another device took over earlier). Defaults to
+            now. Never earlier than the row's started_at.
+
+    Imported rows are never touched, even if a stale id points at one.
     """
+    end_text = to_history_timestamp(ended_at or _utc_now())
     with get_db_connection() as conn:
         conn.execute(
             """
             UPDATE radio_history
-            SET ended_at = datetime('now'), position_ms = ?, end_reason = ?
-            WHERE id = ?
+            SET ended_at = MAX(?, started_at), position_ms = ?, end_reason = ?
+            WHERE id = ? AND imported = 0
             """,
-            (duration_ms, reason, history_id)
+            (end_text, duration_ms, reason, history_id),
         )
         conn.commit()
 
@@ -160,13 +174,15 @@ def import_play(
 
     For plays recorded elsewhere (the phone offline). Unlike start_play/end_play
     it skips the 15-minute dedup (the caller dedups by command id) and does not
-    commit: it runs inside the caller's transaction.
+    commit: it runs inside the caller's transaction. The row is flagged
+    `imported`, so live start_play()/end_play() never reuse or rewrite it.
     """
     cursor = conn.execute(
         """
         INSERT INTO radio_history
-            (track_id, source_type, started_at, ended_at, position_ms, end_reason)
-        VALUES (?, ?, ?, ?, ?, ?)
+            (track_id, source_type, started_at, ended_at, position_ms, end_reason,
+             imported)
+        VALUES (?, ?, ?, ?, ?, ?, 1)
         """,
         (
             track_id,

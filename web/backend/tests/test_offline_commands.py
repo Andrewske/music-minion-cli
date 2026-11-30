@@ -90,7 +90,7 @@ def test_migration_creates_receipts_table() -> None:
             r["name"]
             for r in conn.execute("PRAGMA index_list(offline_command_receipts)")
         }
-    assert version == SCHEMA_VERSION == 79
+    assert version == SCHEMA_VERSION == 80
     assert cols == {
         "command_id",
         "kind",

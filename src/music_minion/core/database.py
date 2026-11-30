@@ -19,7 +19,7 @@ from ..domain.library.models import Track
 
 
 # Database schema version for migrations
-SCHEMA_VERSION = 79  # offline_command_receipts (offline outbox commands)
+SCHEMA_VERSION = 80  # radio_history.imported (offline plays never reused live)
 
 
 # Initial top 50 curated emojis for music reactions
@@ -898,6 +898,21 @@ def _migrate_v79_offline_command_receipts(conn) -> None:
         CREATE INDEX IF NOT EXISTS idx_offline_command_receipts_created
         ON offline_command_receipts(created_at)
     """)
+
+
+def _migrate_v80_radio_history_imported(conn) -> None:
+    """Flag plays imported from the phone so live dedup never reuses them.
+
+    start_play() reuses a recent row of the same track as the live history id
+    and end_play() then overwrites its end time, so an imported (completed,
+    phone-timed) row must be invisible to that lookup.
+    """
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(radio_history)")}
+    # No table (partial test schemas): nothing to flag.
+    if columns and "imported" not in columns:
+        conn.execute(
+            "ALTER TABLE radio_history ADD COLUMN imported INTEGER NOT NULL DEFAULT 0"
+        )
 
 
 def _migrate_v64_track_predictions(conn) -> None:
@@ -3933,6 +3948,14 @@ def migrate_database(conn, current_version: int) -> None:
         conn.execute("RELEASE SAVEPOINT migrate_v79")
         conn.commit()
         logger.info("  ✓ Migration to v79 complete: offline_command_receipts")
+
+    if current_version < 80:
+        logger.info("Running migration to v80: radio_history.imported...")
+        conn.execute("SAVEPOINT migrate_v80")
+        _migrate_v80_radio_history_imported(conn)
+        conn.execute("RELEASE SAVEPOINT migrate_v80")
+        conn.commit()
+        logger.info("  ✓ Migration to v80 complete: radio_history.imported")
 
 
 def ensure_schema_not_newer(conn: sqlite3.Connection, db_path: Path) -> None:
