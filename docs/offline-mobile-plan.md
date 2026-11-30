@@ -58,7 +58,7 @@ Recent listening fits: of the last 300 `radio_history` plays, 276 were files in 
 ### Tracks in the DB (pi, live)
 
 - 33,111 tracks. Only 6,181 have a `local_path` (6,172 `local`, 7 `file`, 2 `youtube`). All 18,017 SoundCloud and 8,913 Spotify tracks have no file.
-- `local_path` is absolute under `/home/kevin/Music/` (pi container mounts the same path). 2 outliers use lowercase `/home/kevin/music/youtube/...`. No duplicate paths. `relpath = local_path - '/home/kevin/Music/'` maps 1:1 to the phone's Syncthing folder.
+- `local_path` is absolute under `/home/kevin/Music/` (pi container mounts the same path). 2 outliers use lowercase `/home/kevin/music/youtube/...`. No duplicate paths. Correction (2026-11-30): the pi's `music.library_paths` is `['/home/kevin/Music/EDM']`, so `library_relpath` is `2026/Jan 26/x.mp3`. The phone lookup (PR #138) matches on folder-boundary suffixes in both directions, so picking either the phone's `Music` or `Music/EDM` folder works.
 - Playlist coverage splits cleanly. Local-file playlists are 100% playable: `2026` (600), `All` (6,181), `NYE 26 *`, `Stoned With Headphones *`, `BassHeadsDelight *`, `Bday 26`, `Still With You`. SoundCloud monthly playlists (`Oct 26`, `2025a`, ...) are 0%.
 - The last 214 listen sessions were all local-file tracks.
 - A manual playlist named `Offline` (id 417, 1 track) already exists.
