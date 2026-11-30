@@ -572,14 +572,3 @@ async def list_folders(
         logger.exception("Failed to list folders")
         raise HTTPException(status_code=500, detail=str(e))
 
-
-class ScrobbleRequest(BaseModel):
-    played_ms: int
-
-
-@router.post("/tracks/{track_id}/scrobble")
-async def scrobble_track(track_id: int, request: ScrobbleRequest, db=Depends(get_db)):
-    cursor = db.execute("SELECT id FROM tracks WHERE id = ?", (track_id,))
-    if not cursor.fetchone():
-        raise HTTPException(404, "Track not found")
-    return {"ok": True}

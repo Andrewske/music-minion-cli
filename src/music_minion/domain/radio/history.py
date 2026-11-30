@@ -5,6 +5,7 @@ Provides functions for querying radio_history table with filtering,
 pagination, and aggregation for stats and analytics.
 """
 
+import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Optional
@@ -134,6 +135,50 @@ def end_play(history_id: int, duration_ms: int, reason: str = "skip") -> None:
             (duration_ms, reason, history_id)
         )
         conn.commit()
+
+
+def to_history_timestamp(dt: datetime) -> str:
+    """Render a datetime as radio_history's naive-UTC text ('YYYY-MM-DD HH:MM:SS').
+
+    Same shape SQLite's datetime('now') writes for live plays, so imported and
+    live rows sort and filter together. Naive input is taken as UTC.
+    """
+    utc = dt if dt.tzinfo is None else dt.astimezone(UTC).replace(tzinfo=None)
+    return utc.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def import_play(
+    conn: sqlite3.Connection,
+    track_id: int,
+    started_at: datetime,
+    ended_at: datetime,
+    listened_ms: int,
+    reason: str,
+    source_type: str,
+) -> int:
+    """Insert one completed play with explicit times. Returns the history id.
+
+    For plays recorded elsewhere (the phone offline). Unlike start_play/end_play
+    it skips the 15-minute dedup (the caller dedups by command id) and does not
+    commit: it runs inside the caller's transaction.
+    """
+    cursor = conn.execute(
+        """
+        INSERT INTO radio_history
+            (track_id, source_type, started_at, ended_at, position_ms, end_reason)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            track_id,
+            source_type,
+            to_history_timestamp(started_at),
+            to_history_timestamp(ended_at),
+            listened_ms,
+            reason,
+        ),
+    )
+    assert cursor.lastrowid is not None
+    return cursor.lastrowid
 
 
 # NOTE: position_ms column stores DURATION (actual listening time), not position.

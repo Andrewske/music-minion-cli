@@ -20,7 +20,7 @@ import type { ReactElement } from 'react';
 import { View, Text, Pressable, StyleSheet, ScrollView, Platform, useWindowDimensions } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
-import { Check, MonitorSpeaker, Pause, Play, SkipBack, SkipForward } from 'lucide-react-native';
+import { MonitorSpeaker, Pause, Play, SkipBack, SkipForward } from 'lucide-react-native';
 import type { Track } from '@music-minion/shared';
 import { usePlayerStore } from '../../stores/playerStore';
 import { SeekSlider } from './SeekSlider';
@@ -45,8 +45,7 @@ const haptic = (style: Haptics.ImpactFeedbackStyle): void => {
 /**
  * Render budget: the root subscribes to `currentTrack` only, so it re-renders
  * on track change and its own state. Position ticks re-render NowPlayingSeek
- * alone; play/pause re-renders Transport; the scrobble flag re-renders
- * ScrobbledSlot. Hero, PlayerActionRow and UpNextList are memoized and get
+ * alone; play/pause re-renders Transport. Hero, PlayerActionRow and UpNextList are memoized and get
  * stable callbacks, so none of them re-render while a track plays.
  */
 export function NowPlaying({ onCollapse }: NowPlayingProps): ReactElement | null {
@@ -69,7 +68,6 @@ export function NowPlaying({ onCollapse }: NowPlayingProps): ReactElement | null
         <View style={styles.bannerWrap}><PlaybackErrorBanner /></View>
         <Hero track={track} onDevices={openDevices} />
         <NowPlayingSeek durationSec={track.duration ?? 0} />
-        <ScrobbledSlot />
         <Transport />
         <PlayerActionRow onDevices={openDevices} onQueue={showQueue} />
         <View style={styles.fullWidth} onLayout={(e) => { upNextY.current = e.nativeEvent.layout.y; }}>
@@ -127,20 +125,6 @@ function RemoteDeviceChip({ text, onPress }: { text: string; onPress: () => void
     </Pressable>
   );
 }
-
-const ScrobbledSlot = memo(function ScrobbledSlot(): ReactElement {
-  const visible = usePlayerStore((s) => s.scrobbledThisPlaythrough);
-  return (
-    <View style={styles.scrobbledSlot}>
-      {visible ? (
-        <View testID="now-playing-scrobbled" style={styles.scrobbled}>
-          <Check size={13} color="#666" strokeWidth={2.5} />
-          <Text style={styles.scrobbledText}>Counted as played</Text>
-        </View>
-      ) : null}
-    </View>
-  );
-});
 
 /** ⏮ ▶ ⏭. Owns the isPlaying subscription so the full player root doesn't. */
 const Transport = memo(function Transport(): ReactElement {
@@ -203,9 +187,6 @@ const styles = StyleSheet.create({
     maxWidth: '100%',
   },
   remoteText: { color: '#B39DFF', fontSize: 13, fontWeight: '600', flexShrink: 1 },
-  scrobbledSlot: { height: 18, marginTop: 4, justifyContent: 'center' },
-  scrobbled: { flexDirection: 'row', alignItems: 'center', gap: 4 },
-  scrobbledText: { color: '#666', fontSize: 12 },
   transport: {
     flexDirection: 'row',
     alignItems: 'center',
