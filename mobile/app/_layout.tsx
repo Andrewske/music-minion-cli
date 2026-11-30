@@ -15,6 +15,7 @@ import { hydrateStorage } from '../stores/playerStore';
 import { useLocalLibraryStore } from '../stores/localLibraryStore';
 import { useServerUrl } from '../hooks/useServerUrl';
 import { useSyncWebSocket } from '../hooks/useSyncWebSocket';
+import { useOfflineRuntime } from '../hooks/useOfflineRuntime';
 import { PlayerBar } from '../components/player/PlayerBar';
 import { ConnectionStatus } from '../components/ConnectionStatus';
 import { ConnectionStatusContext } from '../hooks/useConnectionStatus';
@@ -68,6 +69,9 @@ function AppContent() {
   // WebSocket sync for player + device state
   const { status, retry } = useSyncWebSocket({ serverUrl });
   const connection = useMemo(() => ({ status, retry }), [status, retry]);
+
+  // Offline data layer: /health probes, onlineManager, outbox drains, snapshot refresh.
+  useOfflineRuntime(serverUrl, status);
 
   if (isLoading) {
     return (

@@ -1,0 +1,207 @@
+import { describe, expect, it, vi } from 'vitest';
+import { fetchAllTracks, refreshSelected, type RefreshDeps, type TracksPage } from './refresh';
+import { prepareRows } from './prepareRows';
+import { createSnapshotStore } from './snapshotStore';
+import {
+  EMPTY_INDEX,
+  INDEX_FILE,
+  comparisonFile,
+  defaultSelection,
+  onDeviceCount,
+  playlistFile,
+  toComparisonSnapshot,
+  toggleSelection,
+  type PlaylistSummary,
+  type SnapshotIndex,
+  type WireComparisonSnapshot,
+} from './snapshots';
+
+const PLAYLISTS: PlaylistSummary[] = [
+  { id: 1, name: 'House', pin_order: null },
+  { id: 2, name: '2026', pin_order: null },
+  { id: 3, name: 'Pinned B', pin_order: 2 },
+  { id: 4, name: 'Pinned A', pin_order: 1 },
+];
+
+const wireComparison = (id: number): WireComparisonSnapshot => ({
+  playlistId: id,
+  revision: 'r1',
+  generatedAt: '2026-11-30T00:00:00Z',
+  tracks: [
+    { id: 10, title: 'a', artist: null, libraryRelpath: '2026/a.mp3', rating: 1510, comparisonCount: 2, wins: 1, losses: 1, hasRating: true },
+    { id: 11, title: 'b', artist: null, libraryRelpath: null, rating: 1500, comparisonCount: 0, wins: 0, losses: 0, hasRating: false },
+  ],
+  comparedPairs: [[10, 11]],
+});
+
+const page = (name: string, ids: number[], hasMore: boolean): TracksPage => ({
+  playlist_name: name,
+  tracks: ids.map((id) => ({ id, title: `t${id}`, artist: 'x', library_relpath: `2026/${id}.mp3` })),
+  hasMore,
+});
+
+const fakeDeps = (overrides: Partial<RefreshDeps> = {}): RefreshDeps & { files: Map<string, unknown> } => {
+  const files = new Map<string, unknown>();
+  return {
+    files,
+    listPlaylists: vi.fn(async () => PLAYLISTS),
+    fetchTracksPage: vi.fn(async (id: number) => page(`P${id}`, [id * 10], false)),
+    fetchComparisonSnapshot: vi.fn(async (id: number) => wireComparison(id)),
+    writeFile: vi.fn(async (name: string, v: unknown) => {
+      files.set(name, v);
+    }),
+    deleteFile: vi.fn(async (name: string) => {
+      files.delete(name);
+    }),
+    now: () => 1000,
+    ...overrides,
+  };
+};
+
+describe('selection', () => {
+  it('defaults to "2026" plus pinned playlists in pin order', () => {
+    expect(defaultSelection(PLAYLISTS)).toEqual([2, 4, 3]);
+    expect(defaultSelection([])).toEqual([]);
+  });
+
+  it('toggles ids in and out', () => {
+    expect(toggleSelection([1, 2], 2)).toEqual([1]);
+    expect(toggleSelection([1], 2)).toEqual([1, 2]);
+  });
+});
+
+describe('fetchAllTracks', () => {
+  it('pages until hasMore is false', async () => {
+    const fetchTracksPage = vi.fn()
+      .mockResolvedValueOnce(page('P', [1, 2], true))
+      .mockResolvedValueOnce(page('P', [3], false));
+    const deps = fakeDeps({ fetchTracksPage });
+    const { tracks, name } = await fetchAllTracks(deps, 7);
+    expect(name).toBe('P');
+    expect(tracks.map((t) => t.id)).toEqual([1, 2, 3]);
+    expect(fetchTracksPage).toHaveBeenNthCalledWith(2, 7, 2, 500);
+    expect(tracks[0]?.libraryRelpath).toBe('2026/1.mp3');
+  });
+});
+
+describe('refreshSelected', () => {
+  it('uses the default selection first time and writes both files with server_id', async () => {
+    const deps = fakeDeps();
+    const { index, errors } = await refreshSelected(deps, EMPTY_INDEX, 'srv');
+    expect(index.selection).toEqual([2, 4, 3]);
+    expect(Object.keys(index.meta).sort()).toEqual(['2', '3', '4']);
+    expect(errors).toEqual({});
+    expect(deps.files.get(playlistFile(2))).toMatchObject({ playlistId: 2, name: 'P2', serverId: 'srv', fetchedAt: 1000 });
+    expect(deps.files.get(comparisonFile(2))).toMatchObject({ playlistId: 2, revision: 'r1', serverId: 'srv', fetchedAt: 1000 });
+  });
+
+  it('keeps the old snapshot of a playlist whose fetch fails', async () => {
+    const old: SnapshotIndex = {
+      ...EMPTY_INDEX,
+      selection: [1, 2],
+      meta: { '1': { playlistId: 1, name: 'House', serverId: 'srv', fetchedAt: 5, relpaths: [] } },
+    };
+    const deps = fakeDeps({ fetchComparisonSnapshot: vi.fn(async (id: number) => (id === 1 ? Promise.reject(new Error('HTTP 500')) : wireComparison(id))) });
+    const { index, errors } = await refreshSelected(deps, old, 'srv');
+    expect(index.meta['1']?.fetchedAt).toBe(5);
+    expect(index.meta['2']?.fetchedAt).toBe(1000);
+    expect(errors[1]).toBe('HTTP 500');
+    expect(deps.files.has(playlistFile(1))).toBe(false);
+    expect(deps.listPlaylists).not.toHaveBeenCalled();
+  });
+
+  it('rejects a comparison snapshot for the wrong playlist', async () => {
+    const deps = fakeDeps({ fetchComparisonSnapshot: vi.fn(async () => wireComparison(99)) });
+    const { errors } = await refreshSelected(deps, { ...EMPTY_INDEX, selection: [1] }, 'srv');
+    expect(errors[1]).toMatch(/unexpected shape/);
+  });
+
+  it('prunes unselected playlists and deletes their files', async () => {
+    const deps = fakeDeps();
+    const first = await refreshSelected(deps, { ...EMPTY_INDEX, selection: [1, 2] }, 'srv');
+    const { index } = await refreshSelected(deps, { ...first.index, selection: [2] }, 'srv');
+    expect(Object.keys(index.meta)).toEqual(['2']);
+    expect(deps.files.has(playlistFile(1))).toBe(false);
+    expect(deps.files.has(comparisonFile(1))).toBe(false);
+  });
+
+  it('`only` refreshes just those ids', async () => {
+    const deps = fakeDeps();
+    await refreshSelected(deps, { ...EMPTY_INDEX, selection: [1, 2] }, 'srv', [2]);
+    expect(deps.fetchTracksPage).toHaveBeenCalledTimes(1);
+    expect(deps.fetchTracksPage).toHaveBeenCalledWith(2, 0, 500);
+  });
+});
+
+describe('derived views', () => {
+  it('toComparisonSnapshot keeps ratings only for tracks with a row', () => {
+    const snap = toComparisonSnapshot(wireComparison(5));
+    expect(snap.trackIds).toEqual([10, 11]);
+    expect(Object.keys(snap.ratings)).toEqual(['10']);
+    expect(snap.ratings[10]).toEqual({ rating: 1510, comparisonCount: 2, wins: 1, losses: 1 });
+  });
+
+  it('onDeviceCount counts relpaths the local index resolves', () => {
+    const lookup = (r: string | null): string | null => (r === '2026/a.mp3' ? 'content://a' : null);
+    expect(onDeviceCount(['2026/a.mp3', null, '2026/b.mp3'], lookup)).toBe(1);
+  });
+
+  it('prepareRows puts selected first and keeps prepared playlists missing from the list', () => {
+    const index: SnapshotIndex = {
+      ...EMPTY_INDEX,
+      selection: [9, 1],
+      meta: { '9': { playlistId: 9, name: 'Offline only', serverId: 's', fetchedAt: 1, relpaths: [] } },
+    };
+    const rows = prepareRows(PLAYLISTS.slice(0, 2), index, { 1: 'boom' });
+    expect(rows.map((r) => [r.id, r.selected])).toEqual([[1, true], [9, true], [2, false]]);
+    expect(rows[0]?.error).toBe('boom');
+    expect(rows[1]?.meta?.name).toBe('Offline only');
+  });
+});
+
+const storeWith = (serverId: string | null, deps = fakeDeps()) =>
+  ({ deps, store: createSnapshotStore({ ...deps, readFile: async (n: string) => deps.files.get(n) ?? null, getServerId: () => serverId }) });
+
+describe('snapshot store', () => {
+  it('refresh is a no-op offline', async () => {
+    const { store, deps } = storeWith(null);
+    await store.getState().refresh();
+    expect(deps.listPlaylists).not.toHaveBeenCalled();
+    expect(store.getState().refreshing).toBe(false);
+  });
+
+  it('refresh persists the index; hydrate reads it back', async () => {
+    const { store, deps } = storeWith('srv');
+    await store.getState().refresh();
+    expect(deps.files.get(INDEX_FILE)).toMatchObject({ selection: [2, 4, 3] });
+    const again = createSnapshotStore({ ...deps, readFile: async (n: string) => deps.files.get(n) ?? null, getServerId: () => null });
+    await again.getState().hydrate();
+    expect(again.getState().index.selection).toEqual([2, 4, 3]);
+  });
+
+  it('toggle on fetches just that playlist; toggle off prunes it', async () => {
+    const { store, deps } = storeWith('srv');
+    await store.getState().toggle(1, PLAYLISTS);
+    expect(store.getState().index.selection).toEqual([2, 4, 3, 1]);
+    expect(deps.fetchTracksPage).toHaveBeenCalledTimes(1);
+    expect(Object.keys(store.getState().index.meta)).toEqual(['1']);
+    await store.getState().toggle(1, PLAYLISTS);
+    expect(store.getState().index.meta).toEqual({});
+    expect(deps.files.has(playlistFile(1))).toBe(false);
+  });
+
+  it('a refresh requested mid-run is replayed after it', async () => {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const deps = fakeDeps({ listPlaylists: vi.fn(async () => { await gate; return PLAYLISTS; }) });
+    const { store } = storeWith('srv', deps);
+    const first = store.getState().refresh();
+    await store.getState().refresh();
+    release();
+    await first;
+    expect(deps.listPlaylists).toHaveBeenCalledTimes(1);
+    expect(deps.fetchTracksPage).toHaveBeenCalledTimes(6);
+  });
+});
