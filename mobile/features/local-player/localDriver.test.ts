@@ -235,6 +235,19 @@ describe('persistence round trip', () => {
     expect(parseCheckpoint(relaunched.files.data.get(ACTIVE_PLAY_FILE) ?? null)).toMatchObject({ active: null, completed: [] });
   });
 
+  it('a failed crash-play enqueue still restores the queue and keeps the checkpoint', async () => {
+    const h = await started();
+    h.clock.now += 50_000;
+    await handleLocalEvent(h.deps, { type: 'event.playback-progress-updated', position: 50 } as unknown as BackgroundEvent);
+
+    const relaunched = createHarness({ files: h.files });
+    relaunched.enqueue.mockRejectedValueOnce(new Error('no known server identity'));
+    await restoreLocal(relaunched.deps);
+    expect(state(relaunched).ownership.owner).toBe('local');
+    expect(state(relaunched).queue.tracks.map((t) => t.id)).toEqual([1, 2, 3, 4, 5]);
+    expect(relaunched.files.data.has(ACTIVE_PLAY_FILE)).toBe(true);
+  });
+
   it('a server-owned last session restores nothing', async () => {
     const h = await started();
     await releaseToServer(h.deps);

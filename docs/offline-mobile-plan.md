@@ -381,3 +381,42 @@ GPT-6.2 review of the combined offline build, snapshot consistency (2026-11-30),
 - CRITICAL: prepared snapshots were read by id without checking their server. -> files and indexes stored per server (`srv-<server_id>--<name>`, legacy files migrated on hydrate), reads accept only files stamped for the known server, comparison/organizer commands carry the snapshot's `serverId`.
 - HIGH: snapshots forgot successful writes (parallel replay + refresh, success inferred from an entry disappearing, so discarded entries folded in). -> applied journal in the outbox file (moved there by compaction in the same atomic write), acked by the snapshot writer once its file shows the outcome; a fetched snapshot is rejected when a write for that entity was in flight or landed during the fetch (`appliedJournal.judgeFetch`); reconnect drains before it refreshes; organizer session writes are serialized.
 - HIGH: online organizer actions could run before the session's assigns reached the server, and settled-entry reconciliation refetched with the create-or-resume POST. -> the open session refetches with the read-only GET; apply, finish, reorder/shuffle, delete/move bucket and session switches wait (15 s, "Syncing…" in the status bar) for the session's outbox entries and stop with a message on a conflict.
+
+## E2E results (combined build, 2026-11-30)
+
+One release APK from `fix/offline-integration-e2e` (`EXPO_PUBLIC_API_URL=http://10.0.2.2:8642/api`, `EXPO_PUBLIC_E2E=1`) on `mm_test` (`-memory 4096`, animations off, one `maestro test` process per flow).
+
+**Setup.**
+- Backend: a scratch copy of `~/backups/music-minion/laptop-20261021-200948.db` (migrated v69 -> v79 on startup), uvicorn on `:8642` with `MUSIC_MINION_DB_PATH` set and `sc_feed_worker.start_feed_worker` stubbed to a no-op. No pi access.
+- Seed: `mobile/.maestro/hermetic/seed_combined.sql`.
+  - "E2E Compare" (id 3, manual, pinned, 5 tracks) is the offline picker's first row.
+  - "E2E Organizer" (id 5, 8 tracks, newest activity) has an active session with two unlinked buckets.
+  - Default offline selection is 2026 + E2E Compare.
+- Device: the 8 seeded files pushed to `/sdcard/Music/<library_relpath>`. New flow `hermetic/setup_local_music.yml` picks `/sdcard/Music` through the SAF picker. Run it after install and after anything that clears state.
+
+**Flows (final APK, all passing):** 00, 02, 05, 06, 08, 09, 10, 11_offline_local, hermetic/offline_comparison, hermetic/organizer_offline.
+
+**Backend state checked after the offline flows.**
+- 11: one `radio_history` row per offline play (prev, completed, the crashed play closed as `interrupted`, the restored play closed as `stop` at handback), all with the phone's offline timestamps. Pending changes reached 0.
+- Comparisons: 3 `playlist_comparison_history` rows on playlist 3 with the offline vote times. The undone vote never reached the server.
+- Organizer: 3 `bucket_tracks` rows in "Keep" and 3 applied `bucket.assign` receipts. `assigned_count` is 3.
+
+**Fixes.**
+- Cold offline start dropped the restored local queue (11 failed at kill + relaunch). The playback service calls `initLocalPlayer` before the UI's `useOfflineRuntime` has hydrated the connectivity store. `restoreLocal` first enqueues the crashed play, and the outbox threw `no known server identity`, which aborted the whole restore. Two changes:
+  - `initLocalPlayer` now hydrates the connectivity store before restoring.
+  - Crash-play recovery is best effort: on a failed enqueue it keeps `active-play.json` and still restores the queue.
+  - vitest regression in `localDriver.test.ts`.
+- `offline_comparison.yml` asserted exactly 3 pending entries. In the combined build the A/B previews play through the local player, and each finished preview is a `play.record` in the same outbox. It now accepts 4-7. The vote count is still checked by the session counter and the backend query.
+
+**Found, not changed (needs a decision).**
+- (Resolved by #148: imported rows are flagged and excluded from live dedup.) `start_play`'s 15-minute dedup also matches imported offline rows. If the server starts a track that the phone played offline less than 15 minutes earlier, it reuses that row's id, and the later `end_play` overwrites the imported `ended_at`, `position_ms` and `end_reason` (seen on row 10983: a 1 s offline play became 21:50:38 -> 21:54:13, `new_play`). Live replays inside 15 minutes already merge this way. Should imported rows be exempt from the dedup?
+- The crashed play is closed at its last checkpoint (progress events every 5 s). A kill 3 s into a track records `listenedMs: 0`. This matches the design.
+- A prepared organizer session that was deleted on the server returns 404 on every refresh and is never pruned (seen with a stale session left by an earlier install).
+- Test hygiene: a DocumentsUI picker left behind in the app's task makes `expo-share-intent` restart MainActivity on every launch, which broke flow 10. `am force-stop com.google.android.documentsui` before the run.
+
+**Still on-device only (real Pixel).**
+- SAF picker on the real Syncthing folder.
+- `content://` playback of MP3, M4A, WAV and AIFF.
+- Screen off for 1 h with natural transitions.
+- Lockscreen and headset next/prev.
+- Embedded artwork on the lockscreen for local items.

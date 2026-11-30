@@ -16,6 +16,7 @@
 #
 # Afterwards, check the backend DB from the host, e.g.
 #   sqlite3 <snap> "SELECT COUNT(*) FROM offline_command_receipts WHERE kind='comparison.record'"
+# Run setup_local_music.yml first after a fresh install or clearState.
 appId: com.musicminion.app
 ---
 - assertTrue:
@@ -109,7 +110,12 @@ appId: com.musicminion.app
 - tapOn:
     id: "comparison-exit"
 
-# ── outbox holds exactly the 3 records (the undone one was discarded) ──
+# ── outbox: the 3 votes (the undone one was discarded) plus the A/B ──
+# preview plays. Previews play through the local player, which records each
+# finished play as play.record in the same outbox; how many depends on
+# whether card A's track changes between pairs, so allow 1-4 of them. The
+# exact vote count is the "3 votes this session" check above plus the
+# backend query in the header.
 - runFlow:
     file: ../subflows/nav_to.yml
     env:
@@ -119,7 +125,7 @@ appId: com.musicminion.app
       id: "settings-pending-changes"
 - assertVisible:
     id: "settings-pending-changes"
-    text: "Pending changes \\(3\\)"
+    text: "Pending changes \\([4-7]\\)"
 
 # ── reconnect: the outbox drains to the backend ────────────────────────
 - setAirplaneMode: disabled
