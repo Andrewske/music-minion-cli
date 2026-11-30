@@ -5,20 +5,20 @@ import {
   OFFLINE_PROBE_MS,
   ONLINE_PROBE_MS,
   applyProbe,
-  becameReachable,
   isApiReachable,
   isRemoteControlReady,
   nextProbeDelayMs,
   parseHealth,
   parsePrefs,
-  reachableServerId,
   type ConnectivityState,
 } from './connectivity';
+import { reachableTarget } from './serverTarget';
 import { PREFS_KEY, createConnectivityStore, type KeyValueStore } from './connectivityStore';
 
 const OK = { ok: true, serverId: 'srv-1' } as const;
 const FAIL = { ok: false, error: 'timeout' } as const;
 const online: ConnectivityState = applyProbe(INITIAL_CONNECTIVITY, OK, 1);
+const drainId = (s: ConnectivityState): string | null => reachableTarget({ ...s, serverBaseUrl: s.serverBaseUrl ?? 'http://x/api' })?.serverId ?? null;
 
 describe('parseHealth', () => {
   it('a healthy body without server_id is reachable but not drainable', () => {
@@ -26,7 +26,7 @@ describe('parseHealth', () => {
     expect(parseHealth({ status: 'healthy', server_id: '' })).toEqual({ ok: true, serverId: null });
     const next = applyProbe(INITIAL_CONNECTIVITY, { ok: true, serverId: null }, 1);
     expect(isApiReachable(next)).toBe(true);
-    expect(reachableServerId(next)).toBeNull();
+    expect(drainId(next)).toBeNull();
   });
 
   it('accepts healthy/ok with a server_id', () => {
@@ -45,7 +45,7 @@ describe('applyProbe hysteresis', () => {
   it('goes online after one success and records the server id', () => {
     expect(isApiReachable(online)).toBe(true);
     expect(online.knownServerId).toBe('srv-1');
-    expect(reachableServerId(online)).toBe('srv-1');
+    expect(drainId(online)).toBe('srv-1');
   });
 
   it('stays online after one failure, goes offline after two', () => {
@@ -54,7 +54,7 @@ describe('applyProbe hysteresis', () => {
     expect(one.lastError).toBe('timeout');
     const two = applyProbe(one, FAIL, 3);
     expect(isApiReachable(two)).toBe(false);
-    expect(reachableServerId(two)).toBeNull();
+    expect(drainId(two)).toBeNull();
     expect(two.knownServerId).toBe('srv-1');
   });
 
@@ -73,17 +73,12 @@ describe('manual offline + remote control', () => {
   it('manual Offline mode forces apiReachable and remoteControlReady false', () => {
     const forced = { ...online, manualOffline: true, wsStatus: 'connected' as const };
     expect(isApiReachable(forced)).toBe(false);
-    expect(reachableServerId(forced)).toBeNull();
+    expect(drainId(forced)).toBeNull();
     expect(isRemoteControlReady(forced)).toBe(false);
     expect(isRemoteControlReady({ ...forced, manualOffline: false })).toBe(true);
     expect(isRemoteControlReady({ ...online, wsStatus: 'connecting' })).toBe(false);
   });
 
-  it('becameReachable fires on probe success and on toggle off, not while online', () => {
-    expect(becameReachable(INITIAL_CONNECTIVITY, online)).toBe(true);
-    expect(becameReachable({ ...online, manualOffline: true }, online)).toBe(true);
-    expect(becameReachable(online, applyProbe(online, OK, 9))).toBe(false);
-  });
 });
 
 describe('nextProbeDelayMs', () => {

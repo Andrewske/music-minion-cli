@@ -13,7 +13,7 @@
  * Anything unknown rejects the fetch: the old snapshot + journal stay, and
  * the next refresh (after the outbox settles) tries again.
  */
-import { appliedOf } from './outbox';
+import { appliedOf, settledMark } from './outbox';
 import type { AppliedRecord, OutboxEntry, OutboxLog } from './outboxTypes';
 
 export interface FetchWindow {
@@ -21,11 +21,21 @@ export interface FetchWindow {
   readonly startedAt: number;
   /** ms, client clock, taken after the last response arrived. */
   readonly endedAt: number;
+  /**
+   * The outbox's applied mark (`Drainer.appliedMark`), read before the first
+   * request went out. Every record at or below it was applied before the
+   * fetch began. Optional only for callers that cannot capture it; without
+   * it a fetch can never pass an entity's settled mark.
+   */
+  readonly appliedMark?: number;
 }
+
+/** in_flight: a write may still land; landed: a write applied during the fetch; settled: an acked write the fetch may predate. */
+export type RejectCode = 'in_flight' | 'landed' | 'settled';
 
 export type Freshness =
   | { readonly kind: 'accept'; readonly included: readonly AppliedRecord[]; readonly excluded: readonly AppliedRecord[] }
-  | { readonly kind: 'reject'; readonly reason: string };
+  | { readonly kind: 'reject'; readonly code: RejectCode; readonly reason: string };
 
 const touches = (keys: readonly string[], entityKey: string): boolean => keys.includes(entityKey);
 
@@ -36,19 +46,26 @@ export const appliedFor = (log: OutboxLog, serverId: string, entityKey: string):
 const inFlightBefore = (e: OutboxEntry, endedAt: number): boolean =>
   (e.state === 'sent' || e.state === 'stale') && Date.parse(e.firstSentAt ?? e.createdAt) <= endedAt;
 
+const appliedBefore = (r: AppliedRecord, w: FetchWindow): boolean =>
+  w.appliedMark !== undefined && r.appliedSeq !== undefined ? r.appliedSeq <= w.appliedMark : Date.parse(r.appliedAt) < w.startedAt;
+
 const placement = (r: AppliedRecord, w: FetchWindow): 'included' | 'excluded' | 'unknown' => {
-  if (Date.parse(r.appliedAt) < w.startedAt) return 'included';
+  if (appliedBefore(r, w)) return 'included';
   if (Date.parse(r.firstSentAt) > w.endedAt) return 'excluded';
   return 'unknown';
 };
 
 /** Is a snapshot of `entityKey` fetched during `w` consistent with what this phone sent? */
 export const judgeFetch = (log: OutboxLog, serverId: string, entityKey: string, w: FetchWindow): Freshness => {
+  const settled = settledMark(log, serverId, entityKey);
+  if (settled > (w.appliedMark ?? 0)) {
+    return { kind: 'reject', code: 'settled', reason: `${entityKey} was fetched before a change this phone already folded in` };
+  }
   const flying = log.entries.filter((e) => e.serverId === serverId && touches(e.entityKeys, entityKey) && inFlightBefore(e, w.endedAt));
-  if (flying.length > 0) return { kind: 'reject', reason: `${flying.length} change(s) for ${entityKey} still in flight` };
+  if (flying.length > 0) return { kind: 'reject', code: 'in_flight', reason: `${flying.length} change(s) for ${entityKey} still in flight` };
   const records = appliedFor(log, serverId, entityKey);
   const unknown = records.filter((r) => placement(r, w) === 'unknown');
-  if (unknown.length > 0) return { kind: 'reject', reason: `${unknown.length} change(s) for ${entityKey} landed while it was fetched` };
+  if (unknown.length > 0) return { kind: 'reject', code: 'landed', reason: `${unknown.length} change(s) for ${entityKey} landed while it was fetched` };
   return {
     kind: 'accept',
     included: records.filter((r) => placement(r, w) === 'included'),

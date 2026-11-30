@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { judgeFetch, newlyApplied } from './appliedJournal';
-import type { AppliedRecord, OutboxEntry, OutboxLog } from './outboxTypes';
+import { ackApplied, appliedOf } from './outbox';
+import { SETTLED_MARKS_CAP, type AppliedRecord, type OutboxEntry, type OutboxLog } from './outboxTypes';
 
 const T = (s: number): string => new Date(s * 1000).toISOString();
 const ms = (s: number): number => s * 1000;
@@ -49,5 +50,40 @@ describe('newlyApplied', () => {
     const a = log([], [rec('r1', 1, 2)]);
     const b = log([], [rec('r1', 1, 2), rec('r2', 3, 4)]);
     expect(newlyApplied(a, b).map((r) => r.id)).toEqual(['r2']);
+  });
+});
+
+describe('judgeFetch with the applied mark (round 3)', () => {
+  const seqRec = (id: string, appliedSeq: number, firstSent: number, applied: number): AppliedRecord => ({ ...rec(id, firstSent, applied), appliedSeq });
+
+  it('a record at or below the mark captured before the request is included, whatever the clocks say', () => {
+    const out = judgeFetch(log([], [seqRec('r1', 3, 95, 105)]), 'srv', 'playlist:1', { startedAt: ms(100), endedAt: ms(110), appliedMark: 3 });
+    expect(out).toEqual({ kind: 'accept', included: [expect.objectContaining({ id: 'r1' })], excluded: [] });
+  });
+
+  it('a record above the mark that was sent before the fetch ended is unknown', () => {
+    const out = judgeFetch(log([], [seqRec('r1', 4, 95, 99)]), 'srv', 'playlist:1', { startedAt: ms(100), endedAt: ms(110), appliedMark: 3 });
+    expect(out).toMatchObject({ kind: 'reject', code: 'landed' });
+  });
+
+  it('GET-after-ack: a fetch whose mark predates an acked (already folded) record is rejected', () => {
+    const applied = log([], [seqRec('r1', 4, 95, 105)]);
+    const acked = ackApplied(applied, ['r1']);
+    expect(appliedOf(acked)).toEqual([]);
+    const stale = judgeFetch(acked, 'srv', 'playlist:1', { startedAt: ms(90), endedAt: ms(120), appliedMark: 3 });
+    expect(stale).toMatchObject({ kind: 'reject', code: 'settled' });
+    expect(judgeFetch(acked, 'srv', 'playlist:1', { startedAt: ms(130), endedAt: ms(140), appliedMark: 4 }).kind).toBe('accept');
+    // A fetch without a mark can't prove it saw the settled change either.
+    expect(judgeFetch(acked, 'srv', 'playlist:1', { startedAt: ms(130), endedAt: ms(140) }).kind).toBe('reject');
+    // Other entities and servers are unaffected.
+    expect(judgeFetch(acked, 'srv', 'playlist:2', { startedAt: ms(90), endedAt: ms(120), appliedMark: 3 }).kind).toBe('accept');
+    expect(judgeFetch(acked, 'other', 'playlist:1', { startedAt: ms(90), endedAt: ms(120), appliedMark: 3 }).kind).toBe('accept');
+  });
+
+  it('settled marks stay bounded, keeping the highest ones', () => {
+    const records = Array.from({ length: SETTLED_MARKS_CAP + 5 }, (_, i) => ({ ...seqRec(`r${i}`, i + 1, 1, 2), entityKeys: [`playlist:${i}`] }));
+    const acked = ackApplied(log([], records), records.map((r) => r.id));
+    expect(acked.settledMarks).toHaveLength(SETTLED_MARKS_CAP);
+    expect(Math.min(...(acked.settledMarks ?? []).map((m) => m.appliedSeq))).toBe(6);
   });
 });

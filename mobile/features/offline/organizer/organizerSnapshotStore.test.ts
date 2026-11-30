@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ActiveSessionSummary, BucketSession } from '@music-minion/shared';
 import { EMPTY_LOG, type OutboxLog } from '../outbox/outboxTypes';
+import { ackApplied, appliedMark, clearCoverage } from '../outbox/outbox';
 import { serverScopedName } from '../storage/serverScope';
 import { createOrganizerSnapshotStore, type OrganizerSnapshotDeps } from './organizerSnapshotStore';
 import { ORGANIZER_INDEX_FILE, sessionFile } from './sessionSnapshot';
@@ -14,6 +15,8 @@ const S = (name: string, serverId = 'srv'): string => serverScopedName(serverId,
 
 interface Setup {
   readonly deps: OrganizerSnapshotDeps;
+  /** Mutable identity: `known` is the validated server, `target` the reachable one. */
+  readonly ids: { known: string | null; target: string | null };
   readonly fetched: { session: BucketSession };
   readonly files: Map<string, unknown>;
   readonly outbox: { log: OutboxLog };
@@ -26,23 +29,28 @@ const setup = (serverId: string | null = 'srv', known: string | null = serverId,
   const acked: string[] = [];
   const clock = { ms: 100 };
   const fetched = { session: session() };
+  const ids = { known, target: serverId };
   const deps: OrganizerSnapshotDeps = {
-    listActiveSessions: async () => active,
-    fetchSession: async () => JSON.parse(JSON.stringify(fetched.session)),
-    lookupTracks: async (ids) => ids.map((id) => ({ id, title: `t${id}`, artist: null, library_relpath: null })),
+    getTarget: () => (ids.target === null ? null : { serverId: ids.target, baseUrl: `http://${ids.target}/api` }),
+    readsFor: () => ({
+      listActiveSessions: async () => active,
+      fetchSession: async () => JSON.parse(JSON.stringify(fetched.session)),
+      lookupTracks: async (list) => list.map((id) => ({ id, title: `t${id}`, artist: null, library_relpath: null })),
+    }),
     readFile: async (name) => (files.has(name) ? JSON.parse(JSON.stringify(files.get(name))) : null),
     writeFile: async (name, value) => { files.set(name, JSON.parse(JSON.stringify(value))); },
     deleteFile: async (name) => { files.delete(name); },
-    getServerId: () => serverId,
-    getKnownServerId: () => known,
+    getKnownServerId: () => ids.known,
     now: () => clock.ms,
     getOutboxLog: async () => outbox.log,
-    ackApplied: async (ids) => {
-      acked.push(...ids);
-      outbox.log = { ...outbox.log, applied: (outbox.log.applied ?? []).filter((r) => !ids.includes(r.id)) };
+    ackApplied: async (list) => {
+      acked.push(...list);
+      outbox.log = ackApplied(outbox.log, list);
     },
+    appliedMark: async () => appliedMark(outbox.log),
+    clearCoverage: async (srv, key, mark) => { outbox.log = clearCoverage(outbox.log, srv, key, mark); },
   };
-  return { deps, files, outbox, acked, clock, fetched };
+  return { deps, ids, files, outbox, acked, clock, fetched };
 };
 
 type StoredSession = { session: ReturnType<typeof session> };
@@ -83,11 +91,11 @@ describe('organizer snapshot store', () => {
   it('saveLive updates a prepared session only', async () => {
     const { deps, files } = setup();
     const store = createOrganizerSnapshotStore(deps);
-    await store.getState().saveLive(session({ id: 'other' }), { startedAt: 200, endedAt: 210 });
+    await store.getState().saveLive(session({ id: 'other' }), { startedAt: 200, endedAt: 210, serverId: 'srv' });
     expect(files.size).toBe(0);
     await store.getState().toggle('s1', []);
     const live = session({ buckets: [bucket('a', [1]), bucket('b', [4])], unassigned_track_ids: [2, 3] });
-    await store.getState().saveLive(live, { startedAt: 200, endedAt: 210 });
+    await store.getState().saveLive(live, { startedAt: 200, endedAt: 210, serverId: 'srv' });
     expect(stored(files)).toEqual(live);
     expect(Object.keys((files.get(S(sessionFile('s1'))) as { tracks: object }).tracks)).toHaveLength(4);
   });
@@ -182,7 +190,56 @@ describe('applied journal fold', () => {
     const store = createOrganizerSnapshotStore(h.deps);
     await store.getState().toggle('s1', []);
     h.outbox.log = { ...EMPTY_LOG, applied: [appliedRecord(assign('a', 1, 'done'), 195, 205)] };
-    await store.getState().saveLive(session({ unassigned_track_ids: [1, 2] }), { startedAt: 200, endedAt: 210 });
+    await store.getState().saveLive(session({ unassigned_track_ids: [1, 2] }), { startedAt: 200, endedAt: 210, serverId: 'srv' });
     expect(stored(h.files)).toEqual(session());
+  });
+});
+
+describe('round 3: server pinning and the settled watermark', () => {
+  it('a server switch mid-refresh writes nothing and keeps the old file', async () => {
+    const h = setup();
+    const store = createOrganizerSnapshotStore(h.deps);
+    await store.getState().toggle('s1', []);
+    const before = stored(h.files);
+    const reads = h.deps.readsFor({ serverId: 'srv', baseUrl: 'x' });
+    const switching = createOrganizerSnapshotStore({
+      ...h.deps,
+      readsFor: () => ({ ...reads, fetchSession: async (id) => { h.ids.known = 'B'; return reads.fetchSession(id); } }),
+    });
+    await switching.getState().hydrate();
+    h.fetched.session = session({ unassigned_track_ids: [9] });
+    await switching.getState().refresh();
+    expect(stored(h.files)).toEqual(before);
+    expect(switching.getState().errors.s1 ?? switching.getState().lastError).toMatch(/server changed/);
+  });
+
+  it('a live copy read from another server is never saved into the prepared file', async () => {
+    const h = setup();
+    const store = createOrganizerSnapshotStore(h.deps);
+    await store.getState().toggle('s1', []);
+    await store.getState().saveLive(session({ unassigned_track_ids: [42] }), { startedAt: 200, endedAt: 210, appliedMark: 0, serverId: 'B' });
+    expect(stored(h.files)).toEqual(session());
+  });
+
+  it('GET-after-ack: a live GET started before an assign applied lands after the fold+ack and is rejected', async () => {
+    const h = setup();
+    const store = createOrganizerSnapshotStore(h.deps);
+    await store.getState().toggle('s1', []);
+    // 1. The live GET starts: mark captured, response (old membership) still on its way.
+    const getWindow = { startedAt: 200, appliedMark: appliedMark(h.outbox.log), serverId: 'srv' };
+    // 2. The assign applies; compaction journals it with the next applied seq; the fold writes it and acks it.
+    const rec = { ...appliedRecord(assign('a', 1, 'done'), 190, 205), appliedSeq: 1 };
+    h.outbox.log = { ...EMPTY_LOG, applied: [rec], appliedCount: 1 };
+    await store.getState().foldApplied();
+    expect(h.outbox.log.applied).toEqual([]);
+    expect(stored(h.files).buckets[0].track_ids).toEqual([1]);
+    // 3. The old GET response arrives: no journal record left, but it predates the settled change.
+    await store.getState().saveLive(session(), { ...getWindow, endedAt: 260 });
+    expect(stored(h.files).buckets[0].track_ids).toEqual([1]);
+    // A GET started after the ack (mark 1) is accepted.
+    await store.getState().saveLive(session({ buckets: [bucket('a', [1]), bucket('b', [4, 2])], unassigned_track_ids: [3] }), {
+      startedAt: 300, endedAt: 310, appliedMark: 1, serverId: 'srv',
+    });
+    expect(stored(h.files).buckets[1].track_ids).toEqual([4, 2]);
   });
 });

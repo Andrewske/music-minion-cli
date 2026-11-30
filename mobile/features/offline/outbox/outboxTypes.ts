@@ -86,6 +86,21 @@ export interface CoverageLoss {
   readonly lostAtMark: number;
 }
 
+/**
+ * Highest appliedSeq of an entity whose journal records were acked: the
+ * snapshot copy already shows it, and the record is gone from the journal.
+ * A fetch of that entity whose request started before this mark (captured
+ * applied mark below it) may predate the change and is rejected.
+ */
+export interface SettledMark {
+  readonly serverId: string;
+  readonly entityKey: string;
+  readonly appliedSeq: number;
+}
+
+/** Settled marks kept (highest first): far more entities than one phone prepares. */
+export const SETTLED_MARKS_CAP = 500;
+
 export interface OutboxLog {
   readonly nextSeq: number;
   readonly entries: readonly OutboxEntry[];
@@ -95,6 +110,8 @@ export interface OutboxLog {
   readonly appliedCount?: number;
   /** Entities whose journal records were dropped at the cap. Absent = none. */
   readonly coverageLost?: readonly CoverageLoss[];
+  /** Per-entity watermark of acked records. Absent = none. */
+  readonly settledMarks?: readonly SettledMark[];
 }
 
 /** Kinds whose applied outcomes prepared snapshots must fold in (comparisons, organizer). */

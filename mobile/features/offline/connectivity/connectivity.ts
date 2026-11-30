@@ -17,6 +17,8 @@ export interface ConnectivityState {
   readonly consecutiveFailures: number;
   /** server_id from the last successful probe this session. */
   readonly serverId: string | null;
+  /** API base URL that last successful probe hit (pairs with `serverId`; see serverTarget.ts). */
+  readonly serverBaseUrl: string | null;
   readonly knownServerId: string | null;
   readonly manualOffline: boolean;
   readonly wsStatus: WsStatus;
@@ -25,7 +27,7 @@ export interface ConnectivityState {
 }
 
 export type ProbeResult =
-  | { readonly ok: true; readonly serverId: string | null }
+  | { readonly ok: true; readonly serverId: string | null; readonly baseUrl?: string }
   | { readonly ok: false; readonly error: string };
 
 export const FAILURES_TO_OFFLINE = 2;
@@ -38,6 +40,7 @@ export const INITIAL_CONNECTIVITY: ConnectivityState = {
   probeReachable: false,
   consecutiveFailures: 0,
   serverId: null,
+  serverBaseUrl: null,
   knownServerId: null,
   manualOffline: false,
   wsStatus: 'offline',
@@ -67,7 +70,8 @@ export const applyProbe = (s: ConnectivityState, result: ProbeResult, now: numbe
   if (result.ok) {
     const knownServerId = result.serverId ?? s.knownServerId;
     const lastError = result.serverId ? null : '/health: server_id missing; offline changes wait until the pi reports one';
-    return { ...s, probeReachable: true, consecutiveFailures: 0, serverId: result.serverId, knownServerId, lastProbeAt: now, lastError };
+    const serverBaseUrl = result.baseUrl ?? null;
+    return { ...s, probeReachable: true, consecutiveFailures: 0, serverId: result.serverId, serverBaseUrl, knownServerId, lastProbeAt: now, lastError };
   }
   const failures = s.consecutiveFailures + 1;
   const probeReachable = failures >= FAILURES_TO_OFFLINE ? false : s.probeReachable;
@@ -78,8 +82,6 @@ export const isApiReachable = (s: ConnectivityState): boolean => s.probeReachabl
 
 export const isRemoteControlReady = (s: ConnectivityState): boolean => !s.manualOffline && s.wsStatus === 'connected';
 
-/** server_id to drain against: only while the API is reachable. */
-export const reachableServerId = (s: ConnectivityState): string | null => (isApiReachable(s) ? s.serverId : null);
 
 /** Delay before the next probe; null = don't probe (manual Offline mode). */
 export const nextProbeDelayMs = (s: ConnectivityState): number | null => {
@@ -88,9 +90,6 @@ export const nextProbeDelayMs = (s: ConnectivityState): number | null => {
   return s.probeReachable ? ONLINE_PROBE_MS : OFFLINE_PROBE_MS;
 };
 
-/** True on an offline -> online edge of the effective apiReachable. */
-export const becameReachable = (prev: ConnectivityState, next: ConnectivityState): boolean =>
-  !isApiReachable(prev) && isApiReachable(next);
 
 export interface ConnectivityPrefs {
   readonly manualOffline: boolean;

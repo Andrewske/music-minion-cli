@@ -4,10 +4,11 @@
  * - probes GET /health (hysteresis in connectivity.ts) and mirrors the sync
  *   WebSocket status into the connectivity store;
  * - points React Query's onlineManager at apiReachable (not NetInfo);
- * - drains the outbox on start, on offline -> online, and on foreground;
- * - refreshes the prepared snapshots (playlists + organizer sessions) on
- *   reconnect, after the drain (snapshot writers also reject a fetch that
- *   raced a write: appliedJournal.judgeFetch);
+ * - drains the outbox on start and on foreground, and drains then refreshes
+ *   the prepared snapshots (playlists + organizer sessions) whenever the
+ *   validated server changes: offline -> online, or another server validated
+ *   while online (snapshot writers also reject a fetch that raced a write:
+ *   appliedJournal.judgeFetch);
  * - folds the outbox's applied journal into prepared organizer sessions;
  * - shows the snapshots of the known server only.
  */
@@ -16,13 +17,13 @@ import { AppState } from 'react-native';
 import { onlineManager } from '@tanstack/react-query';
 import { healthUrl } from '../features/settings/connectionHealth';
 import {
-  becameReachable,
   isApiReachable,
   nextProbeDelayMs,
   parseHealth,
   type ProbeResult,
   type WsStatus,
 } from '../features/offline/connectivity/connectivity';
+import { needsResync } from '../features/offline/connectivity/serverTarget';
 import { newlyApplied } from '../features/offline/outbox/appliedJournal';
 import { drainThenRefresh } from '../features/offline/snapshots/reconnect';
 import { outboxService, useConnectivityStore, useOrganizerSnapshotStore, useOutboxStore, useSnapshotStore } from '../stores/offlineStores';
@@ -33,7 +34,9 @@ async function probe(serverUrl: string): Promise<ProbeResult> {
   try {
     const res = await fetch(healthUrl(serverUrl), { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS), cache: 'no-store' });
     if (!res.ok) return { ok: false, error: `/health: HTTP ${res.status}` };
-    return parseHealth(await res.json());
+    const result = parseHealth(await res.json());
+    // The id is valid for this URL only: runs pin both (serverTarget.ts).
+    return result.ok ? { ...result, baseUrl: serverUrl } : result;
   } catch (err) {
     return { ok: false, error: `/health: ${err instanceof Error ? err.message : String(err)}` };
   }
@@ -70,8 +73,8 @@ function bindOnlineManager(): void {
   });
 }
 
-/** Drain first, so the refreshed snapshots already show this phone's writes. */
-function onReconnect(): Promise<void> {
+/** Drain first, so the refreshed snapshots already show this phone's writes. Runs read the target themselves. */
+function resync(): Promise<void> {
   return drainThenRefresh(() => outboxService.drain(true), [
     () => useSnapshotStore.getState().refresh(),
     () => useOrganizerSnapshotStore.getState().refresh(),
@@ -111,7 +114,7 @@ export function useOfflineRuntime(serverUrl: string | null, wsStatus: WsStatus):
     const unfold = foldAppliedOrganizerOps();
     const unfollow = followKnownServer();
     const unsub = useConnectivityStore.subscribe((next, prev) => {
-      if (becameReachable(prev, next)) void onReconnect();
+      if (needsResync(prev, next)) void resync();
     });
     return () => { unfold(); unfollow(); unsub(); };
   }, []);

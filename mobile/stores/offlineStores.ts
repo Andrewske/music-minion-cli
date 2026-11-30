@@ -4,28 +4,36 @@
  * AsyncStorage, expo-file-system and the shared API client.
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { getDefaultApiClient, getPlaylistsByLibrary, getSession, listActiveSessions, lookupTracks } from '@music-minion/shared';
+import { createApiClient, type ApiClient } from '@music-minion/shared';
 import { createConnectivityStore } from '../features/offline/connectivity/connectivityStore';
-import { isApiReachable, reachableServerId } from '../features/offline/connectivity/connectivity';
+import { isApiReachable } from '../features/offline/connectivity/connectivity';
+import { liveSessionCalls, sessionReads, snapshotReads, type LiveSessionCalls } from '../features/offline/connectivity/pinnedReads';
+import { reachableTarget, type ServerTarget } from '../features/offline/connectivity/serverTarget';
 import { createDrainer, type DrainTarget } from '../features/offline/outbox/drainer';
 import { createFileOutboxStorage } from '../features/offline/outbox/fileStorage';
 import { createOutboxService } from '../features/offline/outbox/outboxService';
 import type { EnqueueOptions, OutboxEntry } from '../features/offline/outbox/outboxTypes';
 import { createSend } from '../features/offline/outbox/send';
 import { createOrganizerSnapshotStore } from '../features/offline/organizer/organizerSnapshotStore';
-import type { TracksPage } from '../features/offline/snapshots/refresh';
 import { createSnapshotStore } from '../features/offline/snapshots/snapshotStore';
 import { deleteJsonFile, readJsonFile, writeJsonFile } from '../features/offline/storage/jsonFile';
 import { readForServer } from '../features/offline/storage/serverScope';
 
 export const useConnectivityStore = createConnectivityStore(AsyncStorage);
 
-const currentServerId = (): string | null => reachableServerId(useConnectivityStore.getState());
+/** The validated server (identity + the URL that validated it) while reachable. */
+export const currentTarget = (): ServerTarget | null => reachableTarget(useConnectivityStore.getState());
 
-/** Pins the validated identity and the client in use right now for one drain run. */
+/** A client for one target's URL: never the mutable default client, which may already point elsewhere. */
+export const clientFor = (target: ServerTarget): ApiClient => createApiClient(target.baseUrl);
+
+/** Organizer live-session calls pinned to one target. */
+export const liveCallsFor = (target: ServerTarget): LiveSessionCalls => liveSessionCalls(clientFor(target));
+
+/** Pins the validated identity and a client for its URL for one drain run. */
 const currentDrainTarget = (): DrainTarget | null => {
-  const serverId = currentServerId();
-  return serverId === null ? null : { serverId, send: createSend(getDefaultApiClient(), serverId) };
+  const target = currentTarget();
+  return target === null ? null : { serverId: target.serverId, send: createSend(clientFor(target), target.serverId) };
 };
 
 export const outboxDrainer = createDrainer({
@@ -63,10 +71,12 @@ export const enqueueCommand = (
 
 const knownServerId = (): string | null => useConnectivityStore.getState().knownServerId;
 
-/** Snapshot writers check freshness against the outbox file itself and ack the journal. */
+/** Snapshot writers check freshness against the outbox file itself, ack the journal, and clear coverage marks. */
 const journalDeps = {
   getOutboxLog: () => outboxDrainer.getLog(),
   ackApplied: (ids: readonly string[]) => outboxService.ackApplied(ids),
+  appliedMark: () => outboxDrainer.appliedMark(),
+  clearCoverage: (serverId: string, entityKey: string, readMark: number) => outboxService.clearCoverage(serverId, entityKey, readMark),
 };
 
 /**
@@ -75,17 +85,12 @@ const journalDeps = {
  */
 export const readPreparedFile = (name: string): Promise<unknown> => readForServer(readJsonFile, knownServerId(), name);
 
-const fetchTracksPage = (playlistId: number, offset: number, limit: number): Promise<TracksPage> =>
-  getDefaultApiClient().request<TracksPage>(`/playlists/${playlistId}/tracks?limit=${limit}&offset=${offset}`);
-
 export const useSnapshotStore = createSnapshotStore({
-  listPlaylists: () => getPlaylistsByLibrary('local'),
-  fetchTracksPage,
-  fetchComparisonSnapshot: (id) => getDefaultApiClient().request<unknown>(`/comparisons/offline-snapshot?playlist_id=${id}`),
+  getTarget: currentTarget,
+  readsFor: (target) => snapshotReads(clientFor(target)),
   readFile: readJsonFile,
   writeFile: writeJsonFile,
   deleteFile: deleteJsonFile,
-  getServerId: currentServerId,
   getKnownServerId: knownServerId,
   now: () => Date.now(),
   ...journalDeps,
@@ -93,13 +98,11 @@ export const useSnapshotStore = createSnapshotStore({
 
 /** Prepared organizer sessions; read-only endpoints (never the create-or-resume POST). */
 export const useOrganizerSnapshotStore = createOrganizerSnapshotStore({
-  listActiveSessions,
-  fetchSession: (id) => getSession(id),
-  lookupTracks,
+  getTarget: currentTarget,
+  readsFor: (target) => sessionReads(clientFor(target)),
   readFile: readJsonFile,
   writeFile: writeJsonFile,
   deleteFile: deleteJsonFile,
-  getServerId: currentServerId,
   getKnownServerId: knownServerId,
   now: () => Date.now(),
   ...journalDeps,

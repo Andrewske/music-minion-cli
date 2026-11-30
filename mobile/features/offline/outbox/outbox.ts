@@ -3,10 +3,12 @@ import {
   STALE_SENT_AFTER_MS,
   APPLIED_JOURNAL_CAP,
   JOURNALED_KINDS,
+  SETTLED_MARKS_CAP,
   type AppendContext,
   type AppliedRecord,
   type CommandResult,
   type CoverageLoss,
+  type SettledMark,
   type CommandResultStatus,
   type OutboxCommand,
   type OutboxCommandInput,
@@ -228,12 +230,38 @@ export const clearCoverage = (log: OutboxLog, serverId: string, entityKey: strin
   return keep.length === coverageOf(log).length ? log : { ...log, coverageLost: keep };
 };
 
-/** A snapshot writer incorporated these outcomes: drop them from the journal. */
+const markKey = (serverId: string, entityKey: string): string => `${serverId}\u0000${entityKey}`;
+
+export const settledMarksOf = (log: OutboxLog): readonly SettledMark[] => log.settledMarks ?? [];
+
+/** Highest acked appliedSeq for one entity (0 when none). */
+export const settledMark = (log: OutboxLog, serverId: string, entityKey: string): number =>
+  settledMarksOf(log).find((m) => m.serverId === serverId && m.entityKey === entityKey)?.appliedSeq ?? 0;
+
+/** Raise the marks of every entity the acked records touch; keep the highest SETTLED_MARKS_CAP. */
+const raiseMarks = (log: OutboxLog, acked: readonly AppliedRecord[]): readonly SettledMark[] => {
+  const byKey = new Map(settledMarksOf(log).map((m) => [markKey(m.serverId, m.entityKey), m] as const));
+  for (const r of acked) {
+    if (r.appliedSeq === undefined) continue;
+    for (const entityKey of r.entityKeys) {
+      const key = markKey(r.serverId, entityKey);
+      if ((byKey.get(key)?.appliedSeq ?? 0) < r.appliedSeq) byKey.set(key, { serverId: r.serverId, entityKey, appliedSeq: r.appliedSeq });
+    }
+  }
+  return [...byKey.values()].sort((a, b) => b.appliedSeq - a.appliedSeq).slice(0, SETTLED_MARKS_CAP);
+};
+
+/**
+ * A snapshot writer incorporated these outcomes: drop them from the journal
+ * and raise their entities' settled marks in the same write, so a slower
+ * fetch that started before them can still be recognized as stale.
+ */
 export const ackApplied = (log: OutboxLog, ids: readonly string[]): OutboxLog => {
   const drop = new Set(ids);
   const applied = appliedOf(log);
-  if (!applied.some((r) => drop.has(r.id))) return log;
-  return { ...log, applied: applied.filter((r) => !drop.has(r.id)) };
+  const acked = applied.filter((r) => drop.has(r.id));
+  if (acked.length === 0) return log;
+  return { ...log, applied: applied.filter((r) => !drop.has(r.id)), settledMarks: raiseMarks(log, acked) };
 };
 
 const REISSUABLE: ReadonlySet<OutboxEntryState> = new Set(['conflict', 'failed', 'stale']);

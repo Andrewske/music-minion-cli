@@ -7,7 +7,9 @@
  */
 import type { ActiveSessionSummary, BucketSession, TrackName } from '@music-minion/shared';
 import { judgeFetch, type FetchWindow } from '../outbox/appliedJournal';
-import type { OutboxLog } from '../outbox/outboxTypes';
+import type { SessionReads } from '../connectivity/pinnedReads';
+import { isServerChangedError } from '../connectivity/serverTarget';
+import { assertCurrent, type JournalDeps } from '../snapshots/refresh';
 import { appliedOps, applyOps } from './projection';
 import {
   LOOKUP_CHUNK_SIZE,
@@ -25,17 +27,13 @@ import {
   type PreparedSession,
 } from './sessionSnapshot';
 
-export interface SessionRefreshDeps {
-  readonly listActiveSessions: () => Promise<readonly ActiveSessionSummary[]>;
-  readonly fetchSession: (sessionId: string) => Promise<unknown>;
-  readonly lookupTracks: (ids: readonly number[]) => Promise<readonly TrackName[]>;
+/** One refresh run pinned to one server (see snapshots/refresh.ts RefreshDeps). */
+export interface SessionRefreshDeps extends SessionReads, JournalDeps {
+  /** The validated server right now; every write needs it to still be the session's server. */
+  readonly currentServerId: () => string | null;
   readonly writeFile: (name: string, value: unknown) => Promise<void>;
   readonly deleteFile: (name: string) => Promise<void>;
   readonly now: () => number;
-  /** The outbox file right now (journal + in-flight entries; not the UI mirror) for the freshness check. */
-  readonly getOutboxLog: () => Promise<OutboxLog>;
-  /** Drop applied-journal records the written session file already shows. */
-  readonly ackApplied: (ids: readonly string[]) => Promise<void>;
 }
 
 export interface SessionRefreshOutcome {
@@ -72,17 +70,24 @@ export const sessionEntityKey = (sessionId: string): string => `session:${sessio
  * folded in (assign/unassign are idempotent), then every journal record for
  * the session is acked: the file now shows them all.
  */
-export const writeFetchedSession = async (deps: SessionRefreshDeps, prepared: PreparedSession, w: FetchWindow): Promise<PreparedSession> => {
-  const verdict = judgeFetch(await deps.getOutboxLog(), prepared.serverId, sessionEntityKey(prepared.sessionId), w);
+/** What writing a fetched copy needs (no reads: a live copy was fetched elsewhere). */
+export type SessionWriteDeps = Pick<SessionRefreshDeps, 'getOutboxLog' | 'ackApplied' | 'clearCoverage' | 'currentServerId' | 'writeFile'>;
+
+export const writeFetchedSession = async (deps: SessionWriteDeps, prepared: PreparedSession, w: FetchWindow): Promise<PreparedSession> => {
+  const key = sessionEntityKey(prepared.sessionId);
+  const verdict = judgeFetch(await deps.getOutboxLog(), prepared.serverId, key, w);
   if (verdict.kind === 'reject') throw new Error(`organizer session ${prepared.sessionId} kept: ${verdict.reason}`);
+  assertCurrent(deps, prepared.serverId, `organizer session ${prepared.sessionId}`);
   const next = { ...prepared, session: applyOps(prepared.session, appliedOps(verdict.excluded)) };
   await deps.writeFile(sessionFile(prepared.sessionId), next);
   await deps.ackApplied([...verdict.included, ...verdict.excluded].map((r) => r.id));
+  if (w.appliedMark !== undefined) await deps.clearCoverage(prepared.serverId, key, w.appliedMark);
   return next;
 };
 
 /** Fetch one session + its track metadata, then write its file (if fresh enough). */
 export const refreshSession = async (deps: SessionRefreshDeps, sessionId: string, serverId: string, playlistName: string): Promise<PreparedSession> => {
+  const appliedMark = await deps.appliedMark();
   const startedAt = deps.now();
   const session = await fetchParsedSession(deps, sessionId);
   const names = await fetchTrackMeta(deps, sessionTrackIdSet(session));
@@ -96,7 +101,7 @@ export const refreshSession = async (deps: SessionRefreshDeps, sessionId: string
     session,
     tracks: tracksById(names.map(trackFromLookup)),
   };
-  return writeFetchedSession(deps, prepared, { startedAt, endedAt: prepared.fetchedAt });
+  return writeFetchedSession(deps, prepared, { startedAt, endedAt: prepared.fetchedAt, appliedMark });
 };
 
 const playlistNameFor = (id: string, active: readonly ActiveSessionSummary[], index: OrganizerIndex): string =>
@@ -120,6 +125,7 @@ const refreshEach = async (
       prepared.push(p);
       index = withSessionMeta(index, sessionMetaOf(p));
     } catch (err) {
+      if (isServerChangedError(err)) throw err;
       errors[id] = errorText(err);
     }
   }
@@ -138,6 +144,7 @@ export const refreshSelectedSessions = async (
   const selected = resolved.selection ?? [];
   const ids = only ? selected.filter((x) => only.includes(x)) : selected;
   const { index, prepared, errors } = await refreshEach(deps, resolved, ids, serverId, active);
+  assertCurrent(deps, serverId, 'organizer refresh');
   const pruned = pruneUnselectedSessions(index);
   await deleteSessionFiles(deps, pruned.removed);
   return { index: pruned.index, active, prepared, errors };

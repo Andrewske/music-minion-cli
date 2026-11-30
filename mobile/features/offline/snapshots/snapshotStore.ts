@@ -6,11 +6,18 @@
  * Files are per server (storage/serverScope.ts): the store holds the index of
  * one server (`serverId`), the known server at hydrate, switched when a
  * refresh runs against another one. Legacy unscoped files migrate on hydrate.
+ *
+ * A refresh is pinned to the `ServerTarget` validated when it starts: every
+ * read goes to a client built for that target's URL, and before each write
+ * (snapshot files, index) the validated identity is checked again. If the
+ * server changed mid-run, the result is discarded.
  */
 import { create } from 'zustand';
 import type { StoreApi, UseBoundStore } from 'zustand';
 import { migrateLegacy, scopedFiles, type MigrationSpec, type RawFiles } from '../storage/serverScope';
-import { refreshSelected, type RefreshDeps } from './refresh';
+import type { SnapshotReads } from '../connectivity/pinnedReads';
+import { isServerChangedError, type ServerTarget } from '../connectivity/serverTarget';
+import { assertCurrent, refreshSelected, type JournalDeps, type RefreshDeps } from './refresh';
 import {
   EMPTY_INDEX,
   INDEX_FILE,
@@ -25,10 +32,15 @@ import {
   type SnapshotMeta,
 } from './snapshots';
 
-export interface SnapshotStoreDeps extends RefreshDeps {
+export interface SnapshotStoreDeps extends JournalDeps {
   readonly readFile: (name: string) => Promise<unknown>;
-  /** Reachable server_id, or null (offline / unvalidated). */
-  readonly getServerId: () => string | null;
+  readonly writeFile: (name: string, value: unknown) => Promise<void>;
+  readonly deleteFile: (name: string) => Promise<void>;
+  readonly now: () => number;
+  /** The validated, reachable server (id + the URL that validated it), or null. Read once per refresh. */
+  readonly getTarget: () => ServerTarget | null;
+  /** Reads bound to `target`'s URL (never the mutable default client). */
+  readonly readsFor: (target: ServerTarget) => SnapshotReads;
   /** Last validated server_id (persisted), or null before the first probe ever. */
   readonly getKnownServerId: () => string | null;
 }
@@ -99,30 +111,47 @@ const runUseServer = async (ctx: Ctx, serverId: string | null): Promise<void> =>
   ctx.set({ serverId, index, errors: {} });
 };
 
-/** Refresh deps whose file writes land in `serverId`'s namespace. */
-const scopedDeps = (deps: SnapshotStoreDeps, serverId: string): RefreshDeps => ({ ...deps, ...scopedFiles(raw(deps), serverId) });
+/**
+ * The run's identity check: the known server must still be the target's, and
+ * the store must still show that server's index (a showServer for another
+ * one means the index in hand belongs to someone else).
+ */
+const currentFor = (ctx: Ctx, target: ServerTarget): (() => string | null) => (): string | null =>
+  ctx.get().serverId === target.serverId ? ctx.deps.getKnownServerId() : ctx.get().serverId;
 
-const refreshOnce = async (ctx: Ctx, serverId: string, ids?: readonly number[]): Promise<void> => {
+/** Refresh deps pinned to `target`: its reads, its file namespace, its identity check. */
+const pinnedDeps = (ctx: Ctx, target: ServerTarget): RefreshDeps => ({
+  ...ctx.deps,
+  ...ctx.deps.readsFor(target),
+  ...scopedFiles(raw(ctx.deps), target.serverId),
+  currentServerId: currentFor(ctx, target),
+});
+
+const refreshOnce = async (ctx: Ctx, target: ServerTarget, ids?: readonly number[]): Promise<void> => {
+  const { serverId } = target;
   try {
     await runUseServer(ctx, serverId);
-    const { index, errors } = await refreshSelected(scopedDeps(ctx.deps, serverId), ctx.get().index, serverId, ids);
+    const deps = pinnedDeps(ctx, target);
+    const { index, errors } = await refreshSelected(deps, ctx.get().index, serverId, ids);
+    assertCurrent(deps, serverId, 'snapshot index save');
     // Keep a selection toggled while the fetch ran; the next run prunes/fetches for it.
     await saveIndex(ctx, serverId, { ...index, selection: ctx.get().index.selection ?? index.selection });
     ctx.set((s) => ({ errors: ids ? { ...s.errors, ...errors } : errors }));
   } catch (err) {
-    ctx.set({ lastError: `Refreshing offline snapshots failed: ${errorText(err)}` });
+    const prefix = isServerChangedError(err) ? 'Offline snapshots not updated' : 'Refreshing offline snapshots failed';
+    ctx.set({ lastError: `${prefix}: ${errorText(err)}` });
   }
 };
 
 const runRefresh = async (ctx: Ctx, ids?: readonly number[]): Promise<void> => {
-  const serverId = ctx.deps.getServerId();
-  if (serverId === null) return;
+  const target = ctx.deps.getTarget();
+  if (target === null) return;
   if (ctx.get().refreshing) {
     ctx.cell.rerun = true;
     return;
   }
   ctx.set({ refreshing: true, lastError: null });
-  await refreshOnce(ctx, serverId, ids);
+  await refreshOnce(ctx, target, ids);
   ctx.set({ refreshing: false });
   if (ctx.cell.rerun) {
     ctx.cell.rerun = false;
@@ -131,7 +160,7 @@ const runRefresh = async (ctx: Ctx, ids?: readonly number[]): Promise<void> => {
 };
 
 const runToggle = async (ctx: Ctx, id: number, playlists: readonly PlaylistSummary[]): Promise<void> => {
-  const serverId = ctx.get().serverId ?? ctx.deps.getServerId();
+  const serverId = ctx.get().serverId ?? ctx.deps.getTarget()?.serverId ?? null;
   if (serverId === null) return;
   const current = ctx.get().index.selection ?? defaultSelection(playlists);
   const next = toggleSelection(current, id);

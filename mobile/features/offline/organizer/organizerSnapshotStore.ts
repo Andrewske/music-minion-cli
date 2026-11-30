@@ -8,17 +8,24 @@
  * server's sessions (`serverId`). Every session-file write (refresh, live
  * copy, journal fold) runs through one queue, and a fetched copy is written
  * only when it is consistent with the outbox (refreshSessions.writeFetchedSession).
+ *
+ * Refreshes are pinned to the `ServerTarget` validated at their start (reads
+ * through a client for its URL, identity re-checked before every write), and
+ * a live copy is saved only when it came from the prepared file's server.
  */
 import { create } from 'zustand';
 import type { StoreApi, UseBoundStore } from 'zustand';
 import type { ActiveSessionSummary, BucketSession } from '@music-minion/shared';
-import type { FetchWindow } from '../outbox/appliedJournal';
+import type { LiveWindow } from './liveSession';
+import type { SessionReads } from '../connectivity/pinnedReads';
+import { isServerChangedError, type ServerTarget } from '../connectivity/serverTarget';
+import { assertCurrent, type JournalDeps } from '../snapshots/refresh';
 import { appliedOf } from '../outbox/outbox';
 import type { AppliedRecord } from '../outbox/outboxTypes';
 import { migrateLegacy, scopedFiles, type MigrationSpec, type RawFiles } from '../storage/serverScope';
 import { appliedOps, applyOps, groupBySession } from './projection';
 import {
-  defaultSessionSelection, refreshSelectedSessions, withLiveSession, writeFetchedSession, type SessionRefreshDeps,
+  defaultSessionSelection, refreshSelectedSessions, withLiveSession, writeFetchedSession, type SessionRefreshDeps, type SessionWriteDeps,
 } from './refreshSessions';
 import {
   EMPTY_ORGANIZER_INDEX,
@@ -34,13 +41,20 @@ import {
   type SessionMeta,
 } from './sessionSnapshot';
 
-export interface OrganizerSnapshotDeps extends SessionRefreshDeps {
+export interface OrganizerSnapshotDeps extends JournalDeps {
   readonly readFile: (name: string) => Promise<unknown>;
-  /** Reachable server_id, or null (offline / unvalidated). */
-  readonly getServerId: () => string | null;
+  readonly writeFile: (name: string, value: unknown) => Promise<void>;
+  readonly deleteFile: (name: string) => Promise<void>;
+  readonly now: () => number;
+  /** The validated, reachable server (id + the URL that validated it), or null. Read once per refresh. */
+  readonly getTarget: () => ServerTarget | null;
+  /** Reads bound to `target`'s URL (never the mutable default client). */
+  readonly readsFor: (target: ServerTarget) => SessionReads;
   /** Last validated server_id (persisted), or null before the first probe ever. */
   readonly getKnownServerId: () => string | null;
 }
+
+export type { LiveWindow };
 
 export interface OrganizerSnapshotState {
   readonly index: OrganizerIndex;
@@ -60,8 +74,8 @@ export interface OrganizerSnapshotState {
   readonly toggle: (sessionId: string, active: readonly ActiveSessionSummary[]) => Promise<void>;
   /** Read one prepared session file (cached); null when not prepared for the shown server. */
   readonly load: (sessionId: string) => Promise<PreparedSession | null>;
-  /** Store a server copy fetched during `window` of an already-prepared session. No-op otherwise or when stale. */
-  readonly saveLive: (session: BucketSession, window: FetchWindow) => Promise<void>;
+  /** Store a server copy fetched during `window` of an already-prepared session. No-op otherwise, when stale, or from another server. */
+  readonly saveLive: (session: BucketSession, window: LiveWindow) => Promise<void>;
   /** Fold the outbox's applied journal into the prepared files, then ack it. */
   readonly foldApplied: () => Promise<void>;
 }
@@ -87,7 +101,24 @@ export const ORGANIZER_MIGRATION: MigrationSpec<SessionMeta> = {
 
 const raw = (deps: OrganizerSnapshotDeps): RawFiles => ({ readFile: deps.readFile, writeFile: deps.writeFile, deleteFile: deps.deleteFile });
 const files = (ctx: Ctx, serverId: string): RawFiles => scopedFiles(raw(ctx.deps), serverId);
-const scopedDeps = (ctx: Ctx, serverId: string): SessionRefreshDeps => ({ ...ctx.deps, ...files(ctx, serverId) });
+
+/** The validated server, as long as the store still shows `serverId`'s sessions (else the shown one). */
+const currentFor = (ctx: Ctx, serverId: string): (() => string | null) => (): string | null =>
+  ctx.get().serverId === serverId ? ctx.deps.getKnownServerId() : ctx.get().serverId;
+
+const writeDeps = (ctx: Ctx, serverId: string): SessionWriteDeps => ({
+  ...ctx.deps,
+  ...files(ctx, serverId),
+  currentServerId: currentFor(ctx, serverId),
+});
+
+/** Refresh deps pinned to `target`: its reads, its file namespace, its identity check. */
+const pinnedDeps = (ctx: Ctx, target: ServerTarget): SessionRefreshDeps => ({
+  ...ctx.deps,
+  ...ctx.deps.readsFor(target),
+  ...writeDeps(ctx, target.serverId),
+  deleteFile: files(ctx, target.serverId).deleteFile,
+});
 
 /** Session-file writers run one at a time (refresh vs live copy vs fold). */
 const serialized = <T>(ctx: Ctx, step: () => Promise<T>): Promise<T> => {
@@ -116,27 +147,31 @@ const withLoaded = (ctx: Ctx, prepared: readonly PreparedSession[], keep: Organi
   return { ...Object.fromEntries(kept), ...Object.fromEntries(prepared.map((p) => [p.sessionId, p])) };
 };
 
-const refreshOnce = async (ctx: Ctx, serverId: string, ids?: readonly string[]): Promise<void> => {
+const refreshOnce = async (ctx: Ctx, target: ServerTarget, ids?: readonly string[]): Promise<void> => {
+  const { serverId } = target;
   try {
     await runShowServer(ctx, serverId);
-    const out = await refreshSelectedSessions(scopedDeps(ctx, serverId), ctx.get().index, serverId, ids);
+    const deps = pinnedDeps(ctx, target);
+    const out = await refreshSelectedSessions(deps, ctx.get().index, serverId, ids);
+    assertCurrent(deps, serverId, 'organizer index save');
     // Keep a selection toggled while the fetch ran; the next run prunes/fetches for it.
     await saveIndex(ctx, serverId, { ...out.index, selection: ctx.get().index.selection ?? out.index.selection });
     ctx.set((s) => ({ active: out.active, loaded: withLoaded(ctx, out.prepared, out.index), errors: ids ? { ...s.errors, ...out.errors } : out.errors }));
   } catch (err) {
-    ctx.set({ lastError: `Refreshing organizer sessions failed: ${errorText(err)}` });
+    const prefix = isServerChangedError(err) ? 'Organizer sessions not updated' : 'Refreshing organizer sessions failed';
+    ctx.set({ lastError: `${prefix}: ${errorText(err)}` });
   }
 };
 
 const runRefresh = async (ctx: Ctx, ids?: readonly string[]): Promise<void> => {
-  const serverId = ctx.deps.getServerId();
-  if (serverId === null) return;
+  const target = ctx.deps.getTarget();
+  if (target === null) return;
   if (ctx.get().refreshing) {
     ctx.cell.rerun = true;
     return;
   }
   ctx.set({ refreshing: true, lastError: null });
-  await serialized(ctx, () => refreshOnce(ctx, serverId, ids));
+  await serialized(ctx, () => refreshOnce(ctx, target, ids));
   ctx.set({ refreshing: false });
   if (ctx.cell.rerun) {
     ctx.cell.rerun = false;
@@ -145,7 +180,7 @@ const runRefresh = async (ctx: Ctx, ids?: readonly string[]): Promise<void> => {
 };
 
 const runToggle = async (ctx: Ctx, id: string, active: readonly ActiveSessionSummary[]): Promise<void> => {
-  const serverId = ctx.get().serverId ?? ctx.deps.getServerId();
+  const serverId = ctx.get().serverId ?? ctx.deps.getTarget()?.serverId ?? null;
   if (serverId === null) return;
   const current = ctx.get().index.selection ?? defaultSessionSelection(active);
   const next = toggleSessionSelection(current, id);
@@ -177,12 +212,16 @@ const remember = async (ctx: Ctx, next: PreparedSession): Promise<void> => {
   await saveIndex(ctx, next.serverId, withSessionMeta(ctx.get().index, sessionMetaOf(next)));
 };
 
-/** A stale live copy (a write landed or flew during its fetch) is skipped; the journal fold covers it. */
-const runSaveLive = async (ctx: Ctx, session: BucketSession, w: FetchWindow): Promise<void> => {
+/**
+ * A stale live copy (a write landed or flew during its fetch, or it predates
+ * a change already folded in) is skipped; the journal fold covers it. So is a
+ * copy read from another server than the prepared file's.
+ */
+const runSaveLive = async (ctx: Ctx, session: BucketSession, w: LiveWindow): Promise<void> => {
   const prev = await runLoad(ctx, session.id);
-  if (!prev) return;
+  if (!prev || prev.serverId !== w.serverId) return;
   try {
-    await remember(ctx, await writeFetchedSession(scopedDeps(ctx, prev.serverId), withLiveSession(prev, session, w.endedAt), w));
+    await remember(ctx, await writeFetchedSession(writeDeps(ctx, prev.serverId), withLiveSession(prev, session, w.endedAt), w));
   } catch {
     // Not consistent with the outbox: keep the file we have.
   }

@@ -24,14 +24,16 @@ import { organizerSessionKey } from './useOrganizerSessions';
 import { isApiReachable } from '../features/offline/connectivity/connectivity';
 import { chooseBase, type BaseSource } from '../features/offline/organizer/baseSession';
 import { actionBlockedReason, type OrganizerAction } from '../features/offline/organizer/gating';
-import { fetchLiveSession } from '../features/offline/organizer/liveSession';
+import { fetchLiveSession, type LiveSessionDeps, type LiveWindow } from '../features/offline/organizer/liveSession';
 import { ASSIGN_KIND, appliedOps, applyOps, conflictOps, pendingOps, projectSession, type OrganizerCommandKind } from '../features/offline/organizer/projection';
-import { newlyApplied, type FetchWindow } from '../features/offline/outbox/appliedJournal';
+import { newlyApplied } from '../features/offline/outbox/appliedJournal';
 import { useSessionSettle } from './useSessionSettle';
 import type { PreparedSession } from '../features/offline/organizer/sessionSnapshot';
 import { writeMembership, type MembershipWriteDeps } from '../features/offline/organizer/writes';
 import type { SnapshotTrack } from '../features/offline/snapshots/snapshots';
-import { enqueueCommand, useConnectivityStore, useOrganizerSnapshotStore, useOutboxStore } from '../stores/offlineStores';
+import {
+  currentTarget, enqueueCommand, liveCallsFor, outboxDrainer, useConnectivityStore, useOrganizerSnapshotStore, useOutboxStore,
+} from '../stores/offlineStores';
 
 interface UsePlaylistOrganizerOptions {
   playlistId: number;
@@ -107,25 +109,46 @@ function useSettledSync(queryClient: QueryClient, queryKey: readonly unknown[], 
   }, [queryClient, queryKey, sessionId]);
 }
 
-/** Fetch windows of GET results, by object identity (the query disables structural sharing). */
-const liveWindows = new WeakMap<BucketSession, FetchWindow>();
+/** Origin of each live copy, by object identity (the query disables structural sharing). */
+interface LiveMeta {
+  readonly serverId: string;
+  readonly window: LiveWindow | null;
+}
+const liveMeta = new WeakMap<BucketSession, LiveMeta>();
 
-const liveSessionDeps = { getSession: bucketsApi.getSession, createOrResume: bucketsApi.createOrResumeSession, now: Date.now };
+const liveSessionDeps: LiveSessionDeps = {
+  getTarget: currentTarget,
+  callsFor: liveCallsFor,
+  appliedMark: () => outboxDrainer.appliedMark(),
+  getOutboxLog: () => outboxDrainer.getLog(),
+  now: Date.now,
+};
 
 async function fetchOpen(queryClient: QueryClient, queryKey: readonly unknown[], routeSessionId: string, playlistId: number): Promise<BucketSession> {
   const openId = queryClient.getQueryData<BucketSession>(queryKey)?.id ?? routeSessionId;
-  const { session, window } = await fetchLiveSession(liveSessionDeps, openId, playlistId);
-  if (window) liveWindows.set(session, window);
+  const { session, serverId, window } = await fetchLiveSession(liveSessionDeps, openId, playlistId);
+  liveMeta.set(session, { serverId, window });
   return session;
 }
 
-/** A GET copy of a prepared session refreshes its snapshot file (if consistent with the outbox). */
+/** A GET copy of a prepared session refreshes its snapshot file (if consistent with the outbox, from the same server). */
 function useSaveLive(session: BucketSession | undefined): void {
   useEffect(() => {
-    const window = session ? liveWindows.get(session) : undefined;
+    const window = session ? liveMeta.get(session)?.window : undefined;
     if (session && window) void useOrganizerSnapshotStore.getState().saveLive(session, window);
   }, [session]);
 }
+
+/**
+ * The server a shown copy came from: the prepared file's, or the live copy's
+ * fetch origin. A live copy loaded by a session switch (no fetch meta) falls
+ * back to the server validated now.
+ */
+const copyServerId = (base: ReturnType<typeof chooseBase>, prepared: PreparedSession | null, liveServerId: string | null): string | null => {
+  if (!base) return null;
+  if (base.source === 'prepared') return prepared?.serverId ?? null;
+  return liveMeta.get(base.session)?.serverId ?? liveServerId;
+};
 
 const directWrite = (kind: OrganizerCommandKind, bucketId: string, trackId: number): Promise<unknown> =>
   kind === ASSIGN_KIND ? bucketsApi.assignTrack(bucketId, trackId) : bucketsApi.unassignTrack(bucketId, trackId);
@@ -181,7 +204,7 @@ export function usePlaylistOrganizer({ playlistId, sessionId, enabled = true }: 
   const settle = useCallback(() => ensureSettled(session?.id), [ensureSettled, session?.id]);
   const mutations = useServerMutations(queryClient, queryKey, session, { gate: blockedReason, settle });
   // Commands carry the identity of the copy they were made from.
-  const serverId = base?.source === 'prepared' ? (prepared?.serverId ?? null) : liveServerId;
+  const serverId = copyServerId(base, prepared, liveServerId);
   const membership = useMembership(queryClient, queryKey, session, serverId);
 
   return {

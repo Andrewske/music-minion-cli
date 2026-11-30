@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { fetchAllTracks, refreshSelected, type RefreshDeps, type TracksPage } from './refresh';
 import { prepareRows } from './prepareRows';
-import { createSnapshotStore } from './snapshotStore';
+import { createSnapshotStore, type SnapshotStoreDeps } from './snapshotStore';
+import type { ServerTarget } from '../connectivity/serverTarget';
 import { serverScopedName } from '../storage/serverScope';
 import { EMPTY_LOG, type AppliedRecord, type OutboxLog } from '../outbox/outboxTypes';
 import {
@@ -58,6 +59,9 @@ const fakeDeps = (overrides: Partial<RefreshDeps> = {}): RefreshDeps & { files: 
     now: () => 1000,
     getOutboxLog: async () => EMPTY_LOG,
     ackApplied: vi.fn(async () => undefined),
+    appliedMark: async () => 0,
+    clearCoverage: vi.fn(async () => undefined),
+    currentServerId: () => 'srv',
     ...overrides,
   };
 };
@@ -166,10 +170,12 @@ describe('derived views', () => {
 const S = (name: string, serverId = 'srv'): string => serverScopedName(serverId, name);
 
 type Deps = ReturnType<typeof fakeDeps>;
-const storeDeps = (deps: Deps, serverId: string | null, known: string | null = serverId) => ({
+const target = (serverId: string): ServerTarget => ({ serverId, baseUrl: `http://${serverId}/api` });
+const storeDeps = (deps: Deps, serverId: string | null, known: string | null = serverId): SnapshotStoreDeps => ({
   ...deps,
   readFile: async (n: string) => deps.files.get(n) ?? null,
-  getServerId: () => serverId,
+  getTarget: () => (serverId === null ? null : target(serverId)),
+  readsFor: () => deps,
   getKnownServerId: () => known,
 });
 const storeWith = (serverId: string | null, deps = fakeDeps()) => ({ deps, store: createSnapshotStore(storeDeps(deps, serverId)) });
@@ -293,5 +299,62 @@ describe('parseStoredComparison', () => {
     const { parseStoredComparison } = await import('./refresh');
     expect(parseStoredComparison({ ...wireComparison(2), serverId: 'srv' }, 2).serverId).toBe('srv');
     expect(() => parseStoredComparison(wireComparison(2), 2)).toThrow(/server_id/);
+  });
+});
+
+describe('refresh pinned to one server (round 3)', () => {
+  it('a server switch mid-refresh discards the result: nothing written, index untouched', async () => {
+    const id = { known: 'srv' as string };
+    const deps = fakeDeps({
+      // The second page request happens after the user switched to server B.
+      fetchTracksPage: vi.fn(async (pid: number) => {
+        id.known = 'B';
+        return page(`P${pid}`, [pid * 10], false);
+      }),
+    });
+    const readsFor = vi.fn((t: ServerTarget) => { expect(t).toEqual(target('srv')); return deps; });
+    const store = createSnapshotStore({ ...storeDeps(deps, 'srv'), getKnownServerId: () => id.known, readsFor });
+    await store.getState().refresh();
+    expect(readsFor).toHaveBeenCalledTimes(1);
+    expect([...deps.files.keys()]).toEqual([]);
+    expect(store.getState().index.meta).toEqual({});
+    expect(store.getState().lastError).toMatch(/server changed/);
+  });
+
+  it('the store switching to another server mid-refresh also discards it', async () => {
+    const holder: { store: ReturnType<typeof createSnapshotStore> | null } = { store: null };
+    const deps = fakeDeps({
+      fetchComparisonSnapshot: vi.fn(async (pid: number) => {
+        await holder.store?.getState().showServer('B');
+        return wireComparison(pid);
+      }),
+    });
+    const store = createSnapshotStore(storeDeps(deps, 'srv'));
+    holder.store = store;
+    await store.getState().refresh([2]);
+    expect(deps.files.has(S(playlistFile(2)))).toBe(false);
+    expect(store.getState().serverId).toBe('B');
+    expect(store.getState().lastError).toMatch(/server changed/);
+  });
+
+  it('refreshSelected aborts the whole run (no prune, no further writes) once the server changed', async () => {
+    let calls = 0;
+    const deps = fakeDeps({ currentServerId: () => (calls++ < 2 ? 'srv' : 'B') });
+    deps.files.set(playlistFile(9), { keep: true });
+    const start: SnapshotIndex = { ...EMPTY_INDEX, selection: [2, 4], meta: { '9': { playlistId: 9, name: 'x', serverId: 'srv', fetchedAt: 1, relpaths: [] } } };
+    await expect(refreshSelected(deps, start, 'srv')).rejects.toThrow(/server changed/);
+    expect(deps.files.get(playlistFile(9))).toEqual({ keep: true });
+    expect(deps.files.has(playlistFile(4))).toBe(false);
+  });
+
+  it('captures the applied mark before fetching and clears coverage for the fresh comparison file', async () => {
+    const order: string[] = [];
+    const deps = fakeDeps({
+      appliedMark: async () => { order.push('mark'); return 7; },
+      fetchComparisonSnapshot: vi.fn(async (pid: number) => { order.push('fetch'); return wireComparison(pid); }),
+    });
+    await refreshSelected(deps, { ...EMPTY_INDEX, selection: [2] }, 'srv');
+    expect(order).toEqual(['mark', 'fetch']);
+    expect(deps.clearCoverage).toHaveBeenCalledWith('srv', 'playlist:2', 7);
   });
 });

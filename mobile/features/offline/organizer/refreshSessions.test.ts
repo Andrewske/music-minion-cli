@@ -36,6 +36,9 @@ const fake = (sessions: Record<string, unknown>, list: ActiveSessionSummary[]): 
     now: () => 5000,
     getOutboxLog: async () => EMPTY_LOG,
     ackApplied: async () => undefined,
+    appliedMark: async () => 0,
+    clearCoverage: async () => undefined,
+    currentServerId: () => 'srv',
   };
 };
 

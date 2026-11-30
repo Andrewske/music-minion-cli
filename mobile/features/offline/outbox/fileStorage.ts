@@ -9,7 +9,7 @@
  */
 import { readCheckedJsonFile, writeCheckedJsonFile } from '../storage/jsonFile';
 import type { OutboxStorage } from './drainer';
-import { EMPTY_LOG, type AppliedRecord, type CoverageLoss, type OutboxEntry, type OutboxLog } from './outboxTypes';
+import { EMPTY_LOG, type AppliedRecord, type CoverageLoss, type OutboxEntry, type OutboxLog, type SettledMark } from './outboxTypes';
 
 export const OUTBOX_FILENAME = 'outbox.json';
 
@@ -36,6 +36,9 @@ const isApplied = (v: unknown): v is AppliedRecord =>
 const isCoverageLoss = (v: unknown): v is CoverageLoss =>
   isRecord(v) && isString(v.serverId) && isString(v.entityKey) && isInt(v.lostAtMark);
 
+const isSettledMark = (v: unknown): v is SettledMark =>
+  isRecord(v) && isString(v.serverId) && isString(v.entityKey) && isInt(v.appliedSeq);
+
 const shapeError = (what: string): Error => new Error(`outbox file ${OUTBOX_FILENAME}: ${what}`);
 
 /** Throws naming the first element of `list` that fails `check`. */
@@ -61,12 +64,14 @@ export const parseStoredLog = (raw: unknown): OutboxLog => {
   const entries = checkAll(raw.entries, isEntry, 'entry') ?? [];
   const applied = checkAll(raw.applied, isApplied, 'applied record');
   const coverageLost = checkAll(raw.coverageLost, isCoverageLoss, 'coverage mark');
+  const settledMarks = checkAll(raw.settledMarks, isSettledMark, 'settled mark');
   return {
     nextSeq: raw.nextSeq,
     entries,
     ...(applied ? { applied } : {}),
     ...(isInt(raw.appliedCount) ? { appliedCount: raw.appliedCount } : {}),
     ...(coverageLost ? { coverageLost } : {}),
+    ...(settledMarks ? { settledMarks } : {}),
   };
 };
 
