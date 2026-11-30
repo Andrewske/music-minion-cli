@@ -12,6 +12,7 @@ import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-cont
 import Toast from 'react-native-toast-message';
 import { createApiClient, setDefaultApiClient } from '@music-minion/shared';
 import { hydrateStorage } from '../stores/playerStore';
+import { useLocalLibraryStore } from '../stores/localLibraryStore';
 import { useServerUrl } from '../hooks/useServerUrl';
 import { useSyncWebSocket } from '../hooks/useSyncWebSocket';
 import { PlayerBar } from '../components/player/PlayerBar';
@@ -49,6 +50,12 @@ function AppContent() {
       setDefaultApiClient(client);
     }
   }, [serverUrl]);
+
+  // Load the on-device library index; re-index in the background when it is
+  // older than 24 h. Never blocks startup: until it loads, tracks stream.
+  useEffect(() => {
+    void useLocalLibraryStore.getState().refreshIfStale();
+  }, []);
 
   // Route shared URLs to the settings screen. Works on cold start because the
   // ShareIntentProvider is always mounted at the root layout.

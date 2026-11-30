@@ -179,8 +179,8 @@ class TestLookupTracks:
         response = client.post("/api/tracks/lookup", json={"ids": [second, first]})
         assert response.status_code == 200
         assert response.json() == [
-            {"id": second, "title": "Beta", "artist": None},
-            {"id": first, "title": "Alpha", "artist": "Zed"},
+            {"id": second, "title": "Beta", "artist": None, "library_relpath": None},
+            {"id": first, "title": "Alpha", "artist": "Zed", "library_relpath": None},
         ]
 
     def test_lookup_omits_unknown_and_dedupes(self):

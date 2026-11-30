@@ -57,6 +57,7 @@ export default function HomeScreen(): ReactElement {
             title: r.title,
             artist: r.artist ?? undefined,
             album: r.album ?? undefined,
+            library_relpath: r.library_relpath,
           })) ?? [])
         : queue,
     [isSearching, searchResults, queue]

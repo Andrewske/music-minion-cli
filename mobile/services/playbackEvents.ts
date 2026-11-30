@@ -35,7 +35,7 @@ import {
   type PlayerStore,
 } from '@music-minion/shared';
 import { usePlayerStore } from '../stores/playerStore';
-import { resolveStreamUrl } from './e2eHooks';
+import { dropFailedLocalFile, loadedLocalSource, resolveStreamSource } from './playbackSource';
 
 /** Same physical event surfacing twice (dual listeners, fg/bg edge) lands well inside this. */
 const DEDUPE_WINDOW_MS = 1_000;
@@ -65,6 +65,27 @@ export function resetRetryTracking(): void {
   retriedTrackId = null;
 }
 
+/** Re-set the current media item with `url`; returns false if RNTP threw. */
+function reloadCurrentTrack(store: PlayerStore, url: string): boolean {
+  const track = store.currentTrack;
+  if (!track) return false;
+  retryIssuedAt = Date.now();
+  try {
+    TrackPlayer.setMediaItem({
+      mediaId: String(track.id),
+      url,
+      title: track.title,
+      artist: track.artist ?? 'Unknown Artist',
+      duration: track.duration,
+      artworkUrl: getArtworkUrl(track.id),
+    });
+    if (store.isPlaying) TrackPlayer.play();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Retry the SAME track once by re-setting the media item. The cache-buster
  * forces a fresh request through the backend proxy → fresh signed SoundCloud
@@ -73,22 +94,28 @@ export function resetRetryTracking(): void {
 function retryCurrentTrack(store: PlayerStore): void {
   const track = store.currentTrack;
   if (!track) return;
-  retryIssuedAt = Date.now();
-  try {
-    TrackPlayer.setMediaItem({
-      mediaId: String(track.id),
-      url: `${resolveStreamUrl(track.id)}?retry=${Date.now()}`,
-      title: track.title,
-      artist: track.artist ?? 'Unknown Artist',
-      duration: track.duration,
-      artworkUrl: getArtworkUrl(track.id),
-    });
-    if (store.isPlaying) TrackPlayer.play();
-  } catch {
-    // Retry mechanics failed outright — surface and fall through to skip path
-    store.setPlaybackError(`Failed to load: ${track.title}`);
-    scheduleSkip(track.id);
-  }
+  const url = `${resolveStreamSource(track.id).url}?retry=${Date.now()}`;
+  if (reloadCurrentTrack(store, url)) return;
+  // Retry mechanics failed outright — surface and fall through to skip path
+  store.setPlaybackError(`Failed to load: ${track.title}`);
+  scheduleSkip(track.id);
+}
+
+/**
+ * An on-device file failed (moved/replaced by Syncthing, revoked grant,
+ * unsupported codec). Not a server problem, so no reauth probe and no error
+ * window entry: forget the file and stream the track once instead. A stream
+ * failure after this goes through the normal policy.
+ */
+function fallBackFromLocalFile(trackId: number | null): boolean {
+  const local = loadedLocalSource(trackId);
+  if (!local || trackId === null || !local.relpath) return false;
+  dropFailedLocalFile(local.relpath);
+  const store = usePlayerStore.getState();
+  if (reloadCurrentTrack(store, resolveStreamSource(trackId).url)) return true;
+  store.setPlaybackError(`Failed to load: ${store.currentTrack?.title ?? 'Unknown'}`);
+  scheduleSkip(trackId);
+  return true;
 }
 
 function scheduleSkip(erroredTrackId: number | null): void {
@@ -135,6 +162,7 @@ function handleError(now: number): void {
   // Capture the errored track id NOW — a server prune may advance
   // currentTrack while the reauth probe is in flight.
   const trackId = usePlayerStore.getState().currentTrack?.id ?? null;
+  if (fallBackFromLocalFile(trackId)) return;
   void resolvePlaybackError(trackId, now);
 }
 

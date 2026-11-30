@@ -46,6 +46,8 @@ export interface TrackSearchResult {
   title: string;
   artist: string | null;
   album: string | null;
+  /** Path relative to the music library root (Syncthing join key for on-device playback); null when not a library file. */
+  library_relpath?: string | null;
 }
 
 export interface SyncResponse {
