@@ -58,6 +58,13 @@ describe('appendEntry', () => {
     expect(before.entries).toHaveLength(1);
   });
 
+  it('keeps the applied journal when a new command is appended', () => {
+    const journal = [{ id: 'old', kind: 'comparison.record', entityKeys: ['playlist:1'], serverId: 'srv', payload: {}, result: {}, firstSentAt: NOW.toISOString(), appliedAt: NOW.toISOString() }];
+    const log = { ...build([]), applied: journal } as unknown as Parameters<typeof appendEntry>[0];
+    const next = appendEntry(log, cmd(['k']), { id: 'b', now: NOW, serverId: 'srv' });
+    expect(next.applied).toBe(log.applied);
+  });
+
   it('does not reuse seqs after compaction', () => {
     const log = build([{ id: 'a', keys: ['k'] }]);
     const done = compact(applyServerResults(markSent(log, ['a']), [{ id: 'a', status: 'applied' }]), new Date(0));

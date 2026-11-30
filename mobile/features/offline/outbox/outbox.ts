@@ -36,7 +36,7 @@ export const appendEntry = (
     state: 'pending',
     entityKeys: [...input.entityKeys],
   };
-  return { nextSeq: log.nextSeq + 1, entries: [...log.entries, entry] };
+  return { ...log, nextSeq: log.nextSeq + 1, entries: [...log.entries, entry] };
 };
 
 const bySeq = (a: OutboxEntry, b: OutboxEntry): number => a.seq - b.seq;
