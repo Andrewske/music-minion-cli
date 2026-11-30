@@ -182,10 +182,15 @@ def test_missing_track_is_conflict(client: TestClient) -> None:
     assert _history_rows() == []
 
 
-def test_unknown_kind_is_invalid(client: TestClient) -> None:
+def test_unknown_kind_is_unsupported_and_leaves_no_receipt(client: TestClient) -> None:
     [result] = _post(client, _cmd("u", {}, kind="bucket.teleport"))
-    assert result["status"] == "invalid"
+    assert result["status"] == "unsupported"
     assert "unknown command kind" in result["error"]
+    with get_db_connection() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM offline_command_receipts WHERE command_id = 'u'"
+        ).fetchone()
+    assert row is None
 
 
 def test_replayed_invalid_returns_stored_outcome(

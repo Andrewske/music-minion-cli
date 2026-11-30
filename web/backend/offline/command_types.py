@@ -11,7 +11,9 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-CommandStatus = Literal["applied", "duplicate", "conflict", "invalid", "mismatch"]
+CommandStatus = Literal[
+    "applied", "duplicate", "conflict", "invalid", "mismatch", "unsupported"
+]
 
 SideEffect = Callable[[], None]
 

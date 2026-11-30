@@ -116,19 +116,16 @@ def _run_handler(
 def _apply_in_transaction(
     conn: sqlite3.Connection, command: Command, handlers: Mapping[str, Handler]
 ) -> tuple[CommandOutcome, tuple[SideEffect, ...]]:
+    handler = handlers.get(command.kind)
+    if handler is None:
+        # No receipt: an older server must not poison an id the client will
+        # resend after the pi is upgraded. Clients keep it pending and retry.
+        error = f"unknown command kind {command.kind!r}"
+        return CommandOutcome(id=command.id, status="unsupported", error=error), ()
     digest = payload_hash(command.kind, command.payload)
     existing = _claim_receipt(conn, command, digest)
     if existing is not None:
         return _replayed_outcome(existing, command, digest), ()
-    handler = handlers.get(command.kind)
-    if handler is None:
-        outcome = CommandOutcome(
-            id=command.id,
-            status="invalid",
-            error=f"unknown command kind {command.kind!r}",
-        )
-        _store_outcome(conn, outcome)
-        return outcome, ()
     outcome, effects = _run_handler(conn, handler, command)
     _store_outcome(conn, outcome)
     return outcome, effects
