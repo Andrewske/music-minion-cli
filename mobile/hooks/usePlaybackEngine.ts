@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react';
 import TrackPlayer, { PlayerCommand } from '@rntp/player';
 import { usePlayerStore, getCurrentPosition } from '../stores/playerStore';
 import { getDefaultApiClient } from '@music-minion/shared';
-import { resolveStreamUrl } from '../services/e2eHooks';
+import { resolvePlaybackUri } from '../services/playbackSource';
 import {
   registerForegroundPlaybackListeners,
   resetRetryTracking,
@@ -79,7 +79,7 @@ export function usePlaybackEngine(): void {
       try {
         TrackPlayer.setMediaItem({
           mediaId: track.id.toString(),
-          url: resolveStreamUrl(track.id),
+          url: resolvePlaybackUri(track).url,
           title: track.title,
           artist: track.artist ?? 'Unknown Artist',
           duration: track.duration,

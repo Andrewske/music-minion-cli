@@ -10,6 +10,8 @@ import * as Haptics from 'expo-haptics';
 import { Shuffle } from 'lucide-react-native';
 import { usePlayerStore } from '../../stores/playerStore';
 import { TrackArtwork } from './TrackArtwork';
+import { OnDeviceDot } from '../tracks/TrackRow';
+import { useIsOnDevice } from '../../stores/localLibraryStore';
 import { queueInfoLabel, upNextSlice } from '../../features/player/upNext';
 import type { UpNextRow } from '../../features/player/upNext';
 
@@ -55,12 +57,16 @@ function UpNextHeader({ label }: { label: string }): ReactElement {
 }
 
 const UpNextItem = memo(function UpNextItem({ row }: { row: UpNextRow }): ReactElement {
+  const onDevice = useIsOnDevice(row.track.library_relpath);
   return (
     <View style={styles.item}>
       <Text style={styles.position}>{row.position}</Text>
       <TrackArtwork trackId={row.track.id} size={40} radius={4} />
       <View style={styles.itemText}>
-        <Text style={styles.itemTitle} numberOfLines={1}>{row.track.title}</Text>
+        <View style={styles.itemTitleLine}>
+          {onDevice ? <OnDeviceDot /> : null}
+          <Text style={styles.itemTitle} numberOfLines={1}>{row.track.title}</Text>
+        </View>
         <Text style={styles.itemArtist} numberOfLines={1}>{row.track.artist ?? 'Unknown Artist'}</Text>
       </View>
     </View>
@@ -78,7 +84,8 @@ const styles = StyleSheet.create({
   item: { flexDirection: 'row', alignItems: 'center', gap: 12, minHeight: 56 },
   position: { width: 24, color: '#666', fontSize: 12, textAlign: 'right', fontVariant: ['tabular-nums'] },
   itemText: { flex: 1 },
-  itemTitle: { color: '#E0E0E0', fontSize: 14 },
+  itemTitleLine: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  itemTitle: { flexShrink: 1, color: '#E0E0E0', fontSize: 14 },
   itemArtist: { color: '#9E9E9E', fontSize: 12, marginTop: 2 },
   more: { color: '#666', fontSize: 12, paddingVertical: 12, paddingLeft: 36 },
 });

@@ -4,6 +4,7 @@ from fastapi import APIRouter, HTTPException
 from typing import List, Optional, Tuple
 from pydantic import BaseModel
 from time import time
+from ..library_relpath import compute_library_relpath, configured_library_roots
 from ..sc_likes import sc_liked_sql
 from ..queries.emojis import batch_fetch_track_emojis
 from ..queries.track_details import (
@@ -167,6 +168,7 @@ def get_playlist_tracks_with_ratings(
                 t.key_signature,
                 (t.unavailable_at IS NULL) as available,
                 t.artwork_url,
+                t.local_path,
                 {sc_url_col},
                 {sc_liked_col},
                 COALESCE(per.rating, 1500.0) as rating,
@@ -196,10 +198,14 @@ def get_playlist_tracks_with_ratings(
             {k: v for k, v in dict(row).items() if k != "total_count"} for row in rows
         ]
         # SQLite returns boolean exprs as 0/1 — coerce to real bools for the API
+        roots = configured_library_roots()
         for track in tracks:
             track["available"] = bool(track.get("available", 1))
             track["sc_liked"] = bool(track.get("sc_liked") or 0)
             track["soundcloud_url"] = clean_sc_url(track.get("soundcloud_url"))
+            track["library_relpath"] = compute_library_relpath(
+                track.pop("local_path", None), roots
+            )
 
         # Batch-fetch emojis for paginated tracks only
         if tracks:

@@ -20,6 +20,8 @@ export interface Track {
   /** Provider: 'local' | 'soundcloud' | 'spotify' — drives stream binding (SC = HLS). */
   source?: string;
   local_path?: string;
+  /** Path relative to the music library root (Syncthing join key for on-device playback); null when not a library file. */
+  library_relpath?: string | null;
   elo_rating?: number;
   emojis?: string[];
   /** In the user's SoundCloud likes (player queue tracks). */
