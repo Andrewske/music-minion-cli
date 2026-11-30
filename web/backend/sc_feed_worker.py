@@ -8,6 +8,7 @@ A threading lock coordinates daemon runs with the manual
 POST /api/soundcloud/feed-sync trigger.
 """
 
+import sqlite3
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -314,6 +315,24 @@ def _maybe_reconcile_sc_likes() -> None:
         logger.exception("feed_sync_error during sc likes reconcile (continuing)")
 
 
+def _prune_offline_receipts() -> None:
+    """Drop offline command receipts past retention; cheap (indexed), never raises.
+
+    Runs every tick rather than nightly: the delete is idempotent and needs no
+    last-run bookkeeping.
+    """
+    from web.backend.offline.engine import prune_receipts
+
+    try:
+        with get_db_connection() as conn:
+            pruned = prune_receipts(conn)
+            conn.commit()
+        if pruned:
+            logger.info(f"offline_commands: pruned {pruned} old receipts")
+    except sqlite3.Error:
+        logger.exception("offline_commands: receipt pruning failed (continuing)")
+
+
 def _maybe_refresh_favorite_followings() -> None:
     """Nightly batch of S/A artists' followings (follow suggestions); never raises."""
     from web.backend.follow_connections import refresh_favorite_followings
@@ -421,6 +440,7 @@ def start_feed_worker() -> None:
                 _maybe_reconcile_sc_likes()
             with _feed_lock:
                 _maybe_refresh_favorite_followings()
+            _prune_offline_receipts()
             time.sleep(TICK_SECONDS)
 
     threading.Thread(target=_loop, daemon=True, name="sc_feed_worker").start()
