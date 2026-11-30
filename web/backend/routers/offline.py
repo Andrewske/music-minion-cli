@@ -17,6 +17,7 @@ class OfflineCommandIn(BaseModel):
     id: str = Field(min_length=1, max_length=128)
     kind: str = Field(min_length=1, max_length=64)
     payload: dict[str, Any]
+    entityKeys: list[str] = Field(default_factory=list, max_length=16)
 
 
 class OfflineCommandBatch(BaseModel):
@@ -25,7 +26,7 @@ class OfflineCommandBatch(BaseModel):
 
 class OfflineCommandResult(BaseModel):
     id: str
-    status: str  # applied | duplicate | conflict | invalid | mismatch
+    status: str  # applied|duplicate|conflict|invalid|mismatch|unsupported|blocked
     result: dict[str, Any] | None = None
     error: str | None = None
 
@@ -43,7 +44,10 @@ def post_offline_commands(batch: OfflineCommandBatch) -> OfflineCommandResponse:
     committed; resending the same ids is safe (receipts dedup them).
     """
     commands = [
-        Command(id=c.id, kind=c.kind, payload=c.payload) for c in batch.commands
+        Command(
+            id=c.id, kind=c.kind, payload=c.payload, entity_keys=tuple(c.entityKeys)
+        )
+        for c in batch.commands
     ]
     outcomes = apply_batch(commands, HANDLERS)
     return OfflineCommandResponse(

@@ -338,3 +338,42 @@ def test_imported_play_counts_as_listened_for_stories(
             (track_id,),
         ).fetchone()[0]
     assert played == 1
+
+
+def _keyed(command: dict, *keys: str) -> dict:
+    return {**command, "entityKeys": list(keys)}
+
+
+def test_failed_command_blocks_later_commands_on_same_entity(
+    client: TestClient, track_id: int
+) -> None:
+    bad = _keyed(_cmd("k1", _play(track_id, listenedMs=-5)), "playlist:1")
+    dependent = _keyed(_cmd("k2", _play(track_id)), "playlist:1")
+    unrelated = _keyed(
+        _cmd(
+            "k3",
+            _play(
+                track_id,
+                startedAtUtc="2026-11-30T05:00:00Z",
+                endedAtUtc="2026-11-30T05:03:00Z",
+            ),
+        ),
+        "playlist:2",
+    )
+    results = _post(client, bad, dependent, unrelated)
+    assert [r["status"] for r in results] == ["invalid", "blocked", "applied"]
+    with get_db_connection() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM offline_command_receipts WHERE command_id = 'k2'"
+        ).fetchone()
+    assert row is None
+
+
+def test_blocked_command_applies_when_resent_alone(
+    client: TestClient, track_id: int
+) -> None:
+    bad = _keyed(_cmd("b1", _play(track_id, listenedMs=-5)), "playlist:1")
+    dependent = _keyed(_cmd("b2", _play(track_id)), "playlist:1")
+    _post(client, bad, dependent)
+    [result] = _post(client, dependent)
+    assert result["status"] == "applied"

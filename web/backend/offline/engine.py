@@ -33,6 +33,7 @@ class Command:
     id: str
     kind: str
     payload: Mapping[str, Any]
+    entity_keys: tuple[str, ...] = ()
 
 
 def payload_hash(kind: str, payload: Mapping[str, Any]) -> str:
@@ -161,12 +162,37 @@ def run_side_effects(command: Command, effects: Sequence[SideEffect]) -> None:
             )
 
 
+BLOCKING_STATUSES = frozenset({"conflict", "invalid", "mismatch", "unsupported"})
+
+
+def _blocked_outcome(command: Command) -> CommandOutcome:
+    """Skipped, no receipt: an earlier command on the same entity failed."""
+    error = "blocked by an earlier failed command on the same entity"
+    return CommandOutcome(id=command.id, status="blocked", error=error)
+
+
 def apply_batch(
     commands: Sequence[Command], handlers: Mapping[str, Handler]
 ) -> list[CommandOutcome]:
-    """Apply commands strictly in order, one transaction each."""
+    """Apply commands strictly in order, one transaction each.
+
+    Once a command fails, later commands sharing one of its entity keys are
+    skipped as `blocked` (no receipt), so the client can resolve the failure
+    before its dependents apply. Unrelated commands still apply.
+    """
+    failed_keys: set[str] = set()
+    outcomes: list[CommandOutcome] = []
     with get_db_connection() as conn:
-        return [apply_command(conn, command, handlers) for command in commands]
+        for command in commands:
+            keys = set(command.entity_keys)
+            if keys & failed_keys:
+                outcome = _blocked_outcome(command)
+            else:
+                outcome = apply_command(conn, command, handlers)
+            if outcome.status in BLOCKING_STATUSES or outcome.status == "blocked":
+                failed_keys |= keys
+            outcomes.append(outcome)
+    return outcomes
 
 
 def prune_receipts(conn: sqlite3.Connection, days: int = RECEIPT_RETENTION_DAYS) -> int:

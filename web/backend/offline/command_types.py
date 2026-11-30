@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 CommandStatus = Literal[
-    "applied", "duplicate", "conflict", "invalid", "mismatch", "unsupported"
+    "applied", "duplicate", "conflict", "invalid", "mismatch", "unsupported", "blocked"
 ]
 
 SideEffect = Callable[[], None]
