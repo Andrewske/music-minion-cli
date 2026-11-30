@@ -193,6 +193,19 @@ Effort in focused Claude sessions. Each PR ships an APK through the existing app
 
 Exit: timings and results appended here. If 5.13 can't play `content://` on the Pixel, fall back to the 5.0.0 patch described in the findings.
 
+#### Phase 0 results: RNTP upgrade (2026-11-30, branch `feat/rntp-5-13`)
+
+What changed:
+- `@rntp/player` pinned to exact `5.13.0` (Media3 1.9.2 -> 1.11.0, adds `media3-exoplayer-hls`). No JS API we call was removed or renamed; event names are unchanged.
+- `setupPlayer` now passes `autoUpdateMetadataFromStream: false`. 5.13 defaults it to true, which lets ICY/ID3 tags overwrite our DB title/artist on the lockscreen. `cacheMaxSizeBytes` stays unset.
+- 5.0.0 bug found: its headless task passed the raw `{ event, payload }` bundle to our background handler, so `event.type` was undefined and background Ended/Error were dropped. 5.13 normalizes to `{ type, ...payload }`, so the background handler now actually runs. Background advance probably only worked before because the foreground listener still caught events while the process counted as foreground.
+- `handlePlaybackEvent` returns its work promise and the background handler awaits it. 5.12+ holds a wakelock (5s) only while that promise is pending.
+- RN/Expo fit: SDK 55 prebuild has `newArchEnabled=true` and RN 0.83 is bridgeless. `MainApplication` exposes `reactHost`, which only matters if we later opt into `autoStartJs`.
+
+Verified: `tsc --noEmit`, eslint (0 errors), vitest 174/174 (2 new), `expo prebuild --clean`, `assembleDebug` and `assembleRelease`. Maestro on the `mm_test` emulator against a hermetic snapshot backend: 00, 02, 05, 06, 07, 08, 09 and 10 pass (10 flaked once on the shade swipe and passed on re-run). The notification showed the DB title.
+
+Still needs on-device testing (Pixel, online): MP3/M4A/WAV/AIFF start and play, cold seek near the end and repeated seeks, screen off 10+ min with auto-advance, lockscreen play/pause/seek, background advance across several tracks, and headset unplug pauses. Offline `file://`/`content://` playback is untested until Phase 1.
+
 ### Phase 1: local-first audio resolution (1 session) -> PR 2
 
 Works online and offline; online it saves data and survives Tailscale hiccups.
