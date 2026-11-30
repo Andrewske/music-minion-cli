@@ -13,8 +13,7 @@ import { Event, PlaybackState, RepeatMode } from '@rntp/player';
 import type { BackgroundEvent, MediaItem, MediaItemTransitionReason } from '@rntp/player';
 import type { PlayContext, Track } from '@music-minion/shared';
 import { buildQueue, currentTrack, next as nextStep, prev as prevStep, jumpTo, shuffleTracks, syncUpcoming } from '../offline/local-queue/localQueue';
-import type { LocalQueue, QueueStep, Rng } from '../offline/local-queue/localQueue';
-import { recoverAfterCrash } from '../offline/play-recorder/playRecorder';
+import type { LocalQueue, QueueStep } from '../offline/local-queue/localQueue';
 import type { EndReason } from '../offline/play-recorder/playRecorder';
 import type { PlaybackSource } from '../local-library/resolver';
 import { switchOwner } from './ownership';
@@ -22,69 +21,32 @@ import { entryId, followNative, planTopUp, toMediaItem, windowEntries } from './
 import type { WindowEntry } from './nativeWindow';
 import { buildTakeoverQueue } from './takeover';
 import type { TakeoverInput } from './takeover';
-import {
-  adoptItem, drainRecords, observeItem, observePlaying, observePosition, observeRepeat, observeStop, toPayload,
-} from './recorderSession';
+import { adoptItem, observeItem, observePlaying, observePosition, observeRepeat, observeStop } from './recorderSession';
 import type { PlayInfo } from './recorderSession';
 import {
-  ACTIVE_PLAY_FILE, POSITION_FILE, QUEUE_FILE, parseActivePlay, parsePlayer, parsePosition, restorePosition,
+  ACTIVE_PLAY_FILE, POSITION_FILE, QUEUE_FILE, parseCheckpoint, parsePlayer, parsePosition, restorePosition,
   serializePlayer, serializePosition,
 } from './persistence';
-import type { LocalPlayerState, LocalPlayerStore } from './localPlayerStore';
-import type { EnqueueCommand, FileStore } from './seams';
+import type { PersistedPlayer, PersistedPosition, PlayCheckpoint } from './persistence';
+import {
+  activeId, activeIndex, get, isLocal, nativeIds, patch, patchRuntime, positionMs, stampOf,
+} from './driverCore';
+import type { LocalDriverDeps } from './driverCore';
+import { deliverPlays, persistCheckpoint, restorePlays } from './playDelivery';
 
-/** The RNTP calls the driver makes (a subset of the default export). */
-export interface RntpPort {
-  setMediaItems: (items: MediaItem[], startIndex?: number) => void;
-  addMediaItems: (items: MediaItem[]) => void;
-  removeMediaItems: (fromIndex: number, toIndex: number) => void;
-  replaceMediaItem: (index: number, item: MediaItem) => void;
-  skipToNext: () => void;
-  seekTo: (positionSec: number) => void;
-  play: () => void;
-  pause: () => void;
-  setRepeatMode: (mode: RepeatMode) => void;
-  getQueue: () => MediaItem[];
-  getActiveMediaItemIndex: () => number | null;
-  getProgress: () => { position: number };
-  isPlaying: () => boolean;
-}
-
-export interface LocalDriverDeps {
-  store: LocalPlayerStore;
-  rntp: RntpPort;
-  resolve: (track: Track) => PlaybackSource;
-  streamSource: (trackId: number) => PlaybackSource;
-  dropLocalFile: (relpath: string) => void;
-  isApiReachable: () => boolean;
-  enqueueCommand: EnqueueCommand;
-  files: FileStore;
-  now: () => number;
-  newId: () => string;
-  rng: Rng;
-}
+export type { LocalDriverDeps, RntpPort } from './driverCore';
+export { deliverPlays } from './playDelivery';
 
 /** Consecutive load failures before local playback gives up (no runaway walk). */
 export const MAX_CONSECUTIVE_ERRORS = 5;
 export const OFFLINE_BREAKER_MESSAGE = 'Several tracks in a row failed to play. Check the local music folder.';
 
-type Patch = Partial<LocalPlayerState>;
-
-const get = (deps: LocalDriverDeps): LocalPlayerState => deps.store.getState();
-const patch = (deps: LocalDriverDeps, p: Patch): void => deps.store.setState(p);
-const patchRuntime = (deps: LocalDriverDeps, p: Partial<LocalPlayerState['runtime']>): void =>
-  patch(deps, { runtime: { ...get(deps).runtime, ...p } });
-const isLocal = (deps: LocalDriverDeps): boolean => get(deps).ownership.owner === 'local';
-const positionMs = (deps: LocalDriverDeps): number => Math.round(deps.rntp.getProgress().position * 1000);
-const nativeIds = (deps: LocalDriverDeps): string[] => deps.rntp.getQueue().map((i) => i.mediaId ?? '');
-const activeIndex = (deps: LocalDriverDeps): number => deps.rntp.getActiveMediaItemIndex() ?? 0;
-const activeId = (deps: LocalDriverDeps): string | null => nativeIds(deps)[activeIndex(deps)] ?? null;
-
 // ── persistence ──────────────────────────────────────────────────────────
 
 export function persistQueue(deps: LocalDriverDeps): void {
   const s = get(deps);
-  deps.files.write(QUEUE_FILE, serializePlayer({ owner: s.ownership.owner, queue: s.queue, context: s.context }));
+  const player = { ...s.ownership, queue: s.queue, context: s.context, takeover: s.takeover };
+  deps.files.write(QUEUE_FILE, serializePlayer(player));
 }
 
 export function persistPosition(deps: LocalDriverDeps): void {
@@ -94,19 +56,11 @@ export function persistPosition(deps: LocalDriverDeps): void {
     const pos = { trackId: track.id, index: s.queue.index, positionMs: positionMs(deps), savedAt: deps.now() };
     deps.files.write(POSITION_FILE, serializePosition(pos));
   }
-  const active = s.session.recorder.active;
-  if (active) deps.files.write(ACTIVE_PLAY_FILE, JSON.stringify(active));
-  else deps.files.remove(ACTIVE_PLAY_FILE);
+  persistCheckpoint(deps);
 }
 
 /** Hand completed plays to the outbox. The promise keeps RNTP's wakelock while appending. */
-async function flushRecords(deps: LocalDriverDeps): Promise<void> {
-  const { session, records } = drainRecords(get(deps).session);
-  if (records.length === 0) return;
-  patch(deps, { session });
-  persistPosition(deps);
-  await Promise.all(records.map((r) => deps.enqueueCommand('play.record', toPayload(r), ['play'])));
-}
+const flushRecords = (deps: LocalDriverDeps): Promise<void> => deliverPlays(deps);
 
 // ── native window ────────────────────────────────────────────────────────
 
@@ -136,17 +90,26 @@ export function topUp(deps: LocalDriverDeps): void {
 const playInfo = (deps: LocalDriverDeps, itemId: string, track: Track): PlayInfo => {
   const source = get(deps).runtime.sources[itemId];
   const playlistId = get(deps).context?.playlist_id ?? null;
-  return { trackId: track.id, sourceType: source?.kind === 'local' ? 'local_file' : 'stream', playlistId };
+  const sourceType = source?.kind === 'local' ? 'local_file' : 'stream';
+  return { trackId: track.id, sourceType, playlistId, serverId: deps.serverId() };
 };
 
-/** Note the native current item for play recording. */
-function observeCurrent(deps: LocalDriverDeps, itemId: string, reason: EndReason, playing: boolean): void {
+/** The native player is playing `itemId` right now (not loading it, not another item). */
+const nativePlays = (deps: LocalDriverDeps, itemId: string): boolean =>
+  deps.rntp.isPlaying() && activeId(deps) === itemId;
+
+/**
+ * Note the native current item for play recording. The play starts now only
+ * if native playback of this item is confirmed; otherwise it starts on the
+ * IsPlayingChanged that confirms it (load time never counts).
+ */
+function observeCurrent(deps: LocalDriverDeps, itemId: string, reason: EndReason): void {
   const track = currentTrack(get(deps).queue);
   if (!track) return;
   const item = { itemId, info: playInfo(deps, itemId, track) };
-  const ctx = { at: deps.now(), reason, playing, newId: deps.newId };
+  const ctx = { stamp: stampOf(deps), reason, playing: nativePlays(deps, itemId), newId: deps.newId };
   patch(deps, { session: observeItem(get(deps).session, item, ctx) });
-  patchRuntime(deps, { pendingReason: null });
+  patchRuntime(deps, { pendingReason: null, endedFor: null });
 }
 
 /** Replace the native queue with the window around the current track. */
@@ -162,7 +125,7 @@ export function loadWindow(deps: LocalDriverDeps, opts: { play: boolean; positio
   else deps.rntp.pause();
   withSources(deps, built, []);
   patch(deps, { isPlaying: opts.play, error: null });
-  observeCurrent(deps, built[0]?.item.mediaId ?? '', s.runtime.pendingReason ?? 'new_play', opts.play);
+  observeCurrent(deps, built[0]?.item.mediaId ?? '', s.runtime.pendingReason ?? 'new_play');
 }
 
 // ── queue steps ──────────────────────────────────────────────────────────
@@ -177,14 +140,14 @@ const nativeAt = (deps: LocalDriverDeps, queue: LocalQueue, offset: 0 | 1): bool
 
 /** Skip to the step's track: already playing (raced a transition), queued next, or reload. */
 function playStepTarget(deps: LocalDriverDeps, queue: LocalQueue): void {
-  if (nativeAt(deps, queue, 0)) observeCurrent(deps, activeId(deps) ?? '', get(deps).runtime.pendingReason ?? 'skip', get(deps).isPlaying);
+  if (nativeAt(deps, queue, 0)) observeCurrent(deps, activeId(deps) ?? '', get(deps).runtime.pendingReason ?? 'skip');
   else if (nativeAt(deps, queue, 1)) deps.rntp.skipToNext();
   else loadWindow(deps, { play: true, positionMs: 0 });
 }
 
 function stopPlayback(deps: LocalDriverDeps, reason: EndReason): void {
   deps.rntp.pause();
-  patch(deps, { isPlaying: false, session: observeStop(get(deps).session, deps.now(), reason) });
+  patch(deps, { isPlaying: false, session: observeStop(get(deps).session, stampOf(deps), reason) });
   persistQueue(deps);
   persistPosition(deps);
 }
@@ -229,7 +192,7 @@ export function localPause(deps: LocalDriverDeps): void {
 
 export function seekLocal(deps: LocalDriverDeps, ms: number): void {
   deps.rntp.seekTo(Math.max(0, ms) / 1000);
-  patch(deps, { session: observePosition(get(deps).session, 'seeked', deps.now(), Math.max(0, ms)) });
+  patch(deps, { session: observePosition(get(deps).session, 'seeked', stampOf(deps), Math.max(0, ms)) });
   persistPosition(deps);
 }
 
@@ -263,11 +226,18 @@ const transitionReason = (reason: MediaItemTransitionReason, pending: EndReason 
 function onRepeat(deps: LocalDriverDeps, mediaId: string): void {
   const track = currentTrack(get(deps).queue);
   if (!track || mediaId !== get(deps).session.itemId) return;
-  patch(deps, { session: observeRepeat(get(deps).session, playInfo(deps, mediaId, track), deps.now(), deps.newId) });
+  const info = playInfo(deps, mediaId, track);
+  patch(deps, { session: observeRepeat(get(deps).session, info, stampOf(deps), deps.newId) });
 }
 
+/**
+ * A native transition. Only the event naming the CURRENT native item acts:
+ * an older one (two transitions before JS ran, or a late duplicate) is stale,
+ * and the newest event always follows. So the cursor never moves backwards
+ * and topUp() edits the window around the item it was planned for.
+ */
 export async function onTransition(deps: LocalDriverDeps, mediaId: string | null, reason: MediaItemTransitionReason): Promise<void> {
-  if (!isLocal(deps) || !mediaId) return;
+  if (!isLocal(deps) || !mediaId || mediaId !== activeId(deps)) return;
   if (reason === 'repeat') {
     onRepeat(deps, mediaId);
     return flushRecords(deps);
@@ -277,28 +247,45 @@ export async function onTransition(deps: LocalDriverDeps, mediaId: string | null
   if (!followed) return; // stale generation or a server item
   patch(deps, { queue: followed });
   topUp(deps);
-  observeCurrent(deps, mediaId, transitionReason(reason, s.runtime.pendingReason), get(deps).isPlaying);
+  observeCurrent(deps, mediaId, transitionReason(reason, s.runtime.pendingReason));
   persistQueue(deps);
   persistPosition(deps);
   await flushRecords(deps);
 }
 
+/**
+ * Ended is valid only while the native player is still ended on the same
+ * item: an Ended delivered after a new queue (or the next track) started is
+ * stale. Each (generation, item) ends once.
+ */
+function claimEnded(deps: LocalDriverDeps): boolean {
+  const id = activeId(deps);
+  if (id !== null && deps.rntp.getPlaybackState() !== PlaybackState.Ended) return false;
+  const key = `${get(deps).ownership.generation}:${id ?? ''}`;
+  if (get(deps).runtime.endedFor === key) return false;
+  patchRuntime(deps, { endedFor: key });
+  return true;
+}
+
 /** The native queue ran out (JS couldn't top up, or the end of the queue). */
 async function onEnded(deps: LocalDriverDeps): Promise<void> {
+  if (!claimEnded(deps)) return;
   const s = get(deps);
   const synced = followNative(s.queue, s.ownership.generation, activeId(deps)) ?? s.queue;
   await applyStep(deps, nextStep(synced, 'ended'), 'completed');
 }
 
-function onPlaying(deps: LocalDriverDeps, playing: boolean): void {
-  const session = observePlaying(get(deps).session, playing, deps.now(), deps.newId);
+/** Reads the native state at delivery time: a stale IsPlayingChanged can't flip it. */
+function onPlaying(deps: LocalDriverDeps): void {
+  const playing = deps.rntp.isPlaying();
+  const session = observePlaying(get(deps).session, playing, activeId(deps), stampOf(deps), deps.newId);
   patch(deps, { isPlaying: playing, session });
   if (playing) patch(deps, { error: null });
   persistPosition(deps);
 }
 
 function onProgress(deps: LocalDriverDeps, positionSec: number): void {
-  const session = observePosition(get(deps).session, 'checkpoint', deps.now(), Math.round(positionSec * 1000));
+  const session = observePosition(get(deps).session, 'checkpoint', stampOf(deps), Math.round(positionSec * 1000));
   patch(deps, { session });
   persistPosition(deps);
 }
@@ -346,7 +333,7 @@ export function handleLocalEvent(deps: LocalDriverDeps, event: BackgroundEvent):
   if (!isLocal(deps)) return Promise.resolve();
   switch (event.type) {
     case Event.MediaItemTransition: return onTransition(deps, event.item?.mediaId ?? null, event.reason);
-    case Event.IsPlayingChanged: onPlaying(deps, event.playing); return Promise.resolve();
+    case Event.IsPlayingChanged: onPlaying(deps); return Promise.resolve();
     case Event.PlaybackStateChanged: return onState(deps, event.state);
     case Event.PlaybackError: return onError(deps);
     case Event.PlaybackProgressUpdated: onProgress(deps, event.position); return Promise.resolve();
@@ -368,9 +355,9 @@ export async function startLocal(deps: LocalDriverDeps, input: StartLocalInput):
   const queue = buildQueue(input.tracks, { shuffle: input.shuffle, startTrackId: input.startTrackId }, deps.rng);
   if (queue.tracks.length === 0) return;
   const s = get(deps);
-  const session = observeStop(s.session, deps.now(), 'new_play');
+  const session = observeStop(s.session, stampOf(deps), 'new_play');
   patch(deps, { ownership: switchOwner(s.ownership, 'local'), queue, context: input.context, session, error: null });
-  patchRuntime(deps, { pendingReason: null, retriedItemId: null, consecutiveErrors: 0 });
+  patchRuntime(deps, { pendingReason: null, retriedItemId: null, consecutiveErrors: 0, endedFor: null });
   loadWindow(deps, { play: true, positionMs: 0 });
   persistQueue(deps);
   await flushRecords(deps);
@@ -384,14 +371,22 @@ export function takeOver(deps: LocalDriverDeps, input: TakeoverInput, context: P
   const queue = buildTakeoverQueue(input, deps.rng);
   if (!queue) return false;
   const s = get(deps);
-  const session = adoptItem(s.session, activeId(deps), deps.now());
+  const session = adoptItem(s.session, activeId(deps), stampOf(deps));
   const isPlaying = deps.rntp.isPlaying();
-  patch(deps, { ownership: switchOwner(s.ownership, 'local'), queue, context, session, isPlaying, error: null });
-  patchRuntime(deps, { pendingReason: null, retriedItemId: null, consecutiveErrors: 0, sources: {} });
+  const takeover = { endedAtUtc: new Date(deps.now()).toISOString(), positionMs: positionMs(deps) };
+  patch(deps, { ownership: switchOwner(s.ownership, 'local'), queue, context, session, isPlaying, takeover, error: null });
+  patchRuntime(deps, { pendingReason: null, retriedItemId: null, consecutiveErrors: 0, sources: {}, endedFor: null });
   topUp(deps);
   persistQueue(deps);
   persistPosition(deps);
   return true;
+}
+
+/** Local transport state a handback was planned against; any change cancels it. */
+export interface HandbackFence {
+  readonly generation: number;
+  readonly queueIndex: number;
+  readonly nativeItemId: string | null;
 }
 
 export interface Handback {
@@ -399,13 +394,27 @@ export interface Handback {
   readonly positionMs: number;
   readonly context: PlayContext | null;
   readonly isPlaying: boolean;
+  /** The server play the phone took over from, if any. */
+  readonly takeover: { readonly endedAtUtc: string; readonly positionMs: number } | null;
+  readonly fence: HandbackFence;
 }
+
+const fenceOf = (deps: LocalDriverDeps): HandbackFence => ({
+  generation: get(deps).ownership.generation, queueIndex: get(deps).queue.index, nativeItemId: activeId(deps),
+});
+
+/** False once the user (or a native transition) moved local playback after the snapshot. */
+export const fenceHolds = (deps: LocalDriverDeps, fence: HandbackFence): boolean => {
+  const now = fenceOf(deps);
+  return isLocal(deps) && now.generation === fence.generation && now.queueIndex === fence.queueIndex && now.nativeItemId === fence.nativeItemId;
+};
 
 /** What "Resume on server" sends. Null when the local queue is empty. */
 export function handbackSnapshot(deps: LocalDriverDeps): Handback | null {
   const s = get(deps);
   const track = currentTrack(s.queue);
-  return track ? { track, positionMs: positionMs(deps), context: s.context, isPlaying: s.isPlaying } : null;
+  if (!track) return null;
+  return { track, positionMs: positionMs(deps), context: s.context, isPlaying: s.isPlaying, takeover: s.takeover, fence: fenceOf(deps) };
 }
 
 /**
@@ -418,33 +427,67 @@ export async function releaseToServer(deps: LocalDriverDeps): Promise<void> {
   const ids = nativeIds(deps);
   const after = activeIndex(deps) + 1;
   if (after < ids.length) deps.rntp.removeMediaItems(after, ids.length);
-  const session = observeStop(s.session, deps.now(), 'stop');
-  patch(deps, { ownership: switchOwner(s.ownership, 'server'), session, isPlaying: false });
+  const session = observeStop(s.session, stampOf(deps), 'stop');
+  patch(deps, { ownership: switchOwner(s.ownership, 'server'), session, isPlaying: false, takeover: null });
   persistQueue(deps);
   persistPosition(deps);
   await flushRecords(deps);
 }
 
-/** A play that was active when the process died ends at its last checkpoint. */
-async function recoverActivePlay(deps: LocalDriverDeps): Promise<void> {
-  const record = recoverAfterCrash(parseActivePlay(await deps.files.read(ACTIVE_PLAY_FILE)));
-  deps.files.remove(ACTIVE_PLAY_FILE);
-  if (record) await deps.enqueueCommand('play.record', toPayload(record), ['play']);
+interface RestoreFiles {
+  readonly checkpoint: PlayCheckpoint;
+  readonly player: PersistedPlayer | null;
+  readonly position: PersistedPosition | null;
+}
+
+const readRestoreFiles = async (deps: LocalDriverDeps): Promise<RestoreFiles> => ({
+  checkpoint: parseCheckpoint(await deps.files.read(ACTIVE_PLAY_FILE)),
+  player: parsePlayer(await deps.files.read(QUEUE_FILE)),
+  position: parsePosition(await deps.files.read(POSITION_FILE)),
+});
+
+/** The persisted local queue, pointed at the native item, if the native player still plays one of its slots. */
+const survivingQueue = (deps: LocalDriverDeps, player: PersistedPlayer | null): LocalQueue | null =>
+  player?.owner === 'local' ? followNative(player.queue, player.generation, activeId(deps)) : null;
+
+/** JS died, the playback service didn't: adopt its queue and generation, no reload. */
+function adoptNative(deps: LocalDriverDeps, player: PersistedPlayer, queue: LocalQueue): void {
+  const ownership = { owner: 'local' as const, generation: player.generation };
+  patch(deps, { ownership, queue, context: player.context, takeover: player.takeover, isPlaying: deps.rntp.isPlaying() });
+  topUp(deps);
+  observeCurrent(deps, activeId(deps) ?? '', 'interrupted');
+  persistQueue(deps);
+  persistPosition(deps);
+}
+
+/** Process death: load the persisted queue paused at its checkpoint, under a newer generation. */
+function loadPersisted(deps: LocalDriverDeps, player: PersistedPlayer, position: PersistedPosition | null): void {
+  const generation = Math.max(get(deps).ownership.generation, player.generation) + 1;
+  if (player.owner !== 'local' || player.queue.tracks.length === 0) {
+    patch(deps, { ownership: { owner: 'server', generation } });
+    return;
+  }
+  const { queue, positionMs: pos } = restorePosition(player.queue, position);
+  patch(deps, { ownership: { owner: 'local', generation }, queue, context: player.context, takeover: player.takeover });
+  loadWindow(deps, { play: false, positionMs: pos });
 }
 
 /**
- * Cold start: close a crashed play, then resume a local queue (paused, at
- * the checkpointed position) if local owned playback when the app died.
+ * Cold start (or a JS runtime revived next to a live playback service):
+ * restore undelivered and crashed plays into the checkpoint, then resume the
+ * local queue if local owned playback. A native queue that still plays one of
+ * the persisted slots is adopted as is; anything else is replaced, paused at
+ * the checkpointed position. Plays are delivered separately (deliverPlays),
+ * so an outbox failure never blocks the queue restore.
  */
 export async function restoreLocal(deps: LocalDriverDeps): Promise<void> {
-  await recoverActivePlay(deps);
-  const player = parsePlayer(await deps.files.read(QUEUE_FILE));
-  if (!player || player.owner !== 'local' || player.queue.tracks.length === 0) {
+  try {
+    const { checkpoint, player, position } = await readRestoreFiles(deps);
+    const surviving = survivingQueue(deps, player);
+    restorePlays(deps, checkpoint, surviving ? activeId(deps) : null);
+    if (player && surviving) adoptNative(deps, player, surviving);
+    else if (player) loadPersisted(deps, player, position);
+  } finally {
     patch(deps, { restored: true });
-    return;
   }
-  const { queue, positionMs: pos } = restorePosition(player.queue, parsePosition(await deps.files.read(POSITION_FILE)));
-  const ownership = switchOwner(get(deps).ownership, 'local');
-  patch(deps, { ownership, queue, context: player.context, restored: true });
-  loadWindow(deps, { play: false, positionMs: pos });
 }

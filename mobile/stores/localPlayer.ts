@@ -10,13 +10,14 @@ import { getDefaultApiClient } from '@music-minion/shared';
 import type { PlayContext, Track } from '@music-minion/shared';
 import { createLocalPlayerStore } from '../features/local-player/localPlayerStore';
 import {
-  handleLocalEvent, localNext, localPause, localPlay, localPrev, restoreLocal, seekLocal, toggleLocalShuffle,
+  deliverPlays, handleLocalEvent, localNext, localPause, localPlay, localPrev, restoreLocal, seekLocal, toggleLocalShuffle,
 } from '../features/local-player/localDriver';
 import type { LocalDriverDeps } from '../features/local-player/localDriver';
 import {
-  maybeTakeOver, playLocally, playOrganizer, playTracks, resumeOnServer, syncOrganizerQueue, watchConnectivity,
+  maybeTakeOver, parsePlayResponse, playLocally, playOrganizer, playTracks, resumeOnServer, syncOrganizerQueue, watchConnectivity,
 } from '../features/local-player/controller';
-import type { ControllerDeps, OrganizerPlayInput, PlayRequestBody } from '../features/local-player/controller';
+import type { ControllerDeps, OrganizerPlayInput, PlayRequestBody, PlayResult } from '../features/local-player/controller';
+import { createOwnerRouter } from '../features/local-player/ownerRouter';
 import type { TransportActions } from '../features/local-player/facade';
 import { connectivityPort, outboxEnqueue, preparedPlaylistsPort } from '../features/local-player/dataLayerAdapters';
 import { readJsonFile } from '../features/offline/storage/jsonFile';
@@ -57,20 +58,35 @@ export const localDeps: LocalDriverDeps = {
   enqueueCommand: outboxEnqueue(enqueueCommand),
   files: expoFileStore,
   now: () => Date.now(),
+  monoNow: () => performance.now(),
+  // Persisted, so a headless runtime has it once the connectivity store hydrated;
+  // a play started before that is delivered later under the then-known id.
+  serverId: () => useConnectivityStore.getState().knownServerId,
   newId: () => crypto.randomUUID(),
   rng: Math.random,
 };
 
-async function postPlay(body: PlayRequestBody): Promise<boolean> {
+const jsonOrNull = (res: Response): Promise<unknown> => res.json().catch(() => null);
+
+async function postPlay(body: PlayRequestBody): Promise<PlayResult> {
   try {
     const res = await fetch(`${getDefaultApiClient().getBaseUrl()}/player/play`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
-    return res.ok;
+    return parsePlayResponse(res.status, await jsonOrNull(res));
+  } catch (e) {
+    return { status: 'failed', message: `POST /player/play: ${e instanceof Error ? e.message : String(e)}` };
+  }
+}
+
+/** Pause what the server thinks this device plays; the server driver ignores it while local owns RNTP. */
+async function cancelServerPlay(): Promise<void> {
+  try {
+    await usePlayerStore.getState().pause();
   } catch {
-    return false;
+    // Best effort: the server keeps a phantom segment until the next action.
   }
 }
 
@@ -91,6 +107,7 @@ export const controllerDeps: ControllerDeps = {
   activeMediaId: () => TrackPlayer.getActiveMediaItem()?.mediaId ?? null,
   postPlay,
   markServerLoaded: (trackId) => { serverLoadedOverride = trackId; },
+  cancelServerPlay,
 };
 
 export const localOwnsPlayback = (): boolean => useLocalPlayerStore.getState().ownership.owner === 'local';
@@ -126,14 +143,22 @@ let initPromise: Promise<void> | null = null;
 /**
  * Cold start: load the local file index first (restored items must resolve
  * to on-device files, not stream URLs), then restore the local queue and
- * start watching reachability. Memoized.
+ * start watching reachability. Undelivered plays go to the outbox in the
+ * background: a failed append never blocks the restore. Memoized; never rejects.
  */
 export function initLocalPlayer(): Promise<void> {
   initPromise ??= (async (): Promise<void> => {
     await useLocalLibraryStore.getState().hydrate().catch(() => undefined);
     await restoreLocal(localDeps).catch(() => useLocalPlayerStore.setState({ restored: true }));
+    void deliverPlays(localDeps);
     watchConnectivity(controllerDeps);
     if (!isApiReachable()) void maybeTakeOver(controllerDeps);
   })();
   return initPromise;
 }
+
+/**
+ * Native events and remote commands go through this: it waits for the
+ * restore, so an early (cold/headless) delivery reaches the persisted owner.
+ */
+export const routeByOwner = createOwnerRouter(initLocalPlayer, localOwnsPlayback);

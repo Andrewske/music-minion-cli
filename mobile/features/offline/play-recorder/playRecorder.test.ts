@@ -4,6 +4,7 @@ import {
   recoverAfterCrash,
   reducePlayerEvent,
   reducePlayerEvents,
+  rebaseActive,
   takeCompleted,
   type PlayerEvent,
 } from './playRecorder';
@@ -11,21 +12,24 @@ import {
 const T0 = Date.parse('2026-11-30T08:00:00Z');
 const at = (seconds: number): number => T0 + seconds * 1000;
 const iso = (seconds: number): string => new Date(at(seconds)).toISOString();
+/** Wall clock + monotonic clock at `seconds` (the monotonic origin is arbitrary). */
+const t = (seconds: number): { at: number; mono: number } => ({ at: at(seconds), mono: 5_000 + seconds * 1000 });
 
 const started = (seconds: number, id = 'p1', trackId = 10): PlayerEvent => ({
   type: 'started',
-  at: at(seconds),
+  ...t(seconds),
   id,
   trackId,
   sourceType: 'local',
   playlistId: 425,
+  serverId: 'pi-1',
 });
 
 const run = (events: PlayerEvent[]) => reducePlayerEvents(INITIAL_RECORDER, events);
 
 describe('reducePlayerEvent', () => {
   it('records a straight play', () => {
-    const state = run([started(0), { type: 'ended', at: at(180), reason: 'completed' }]);
+    const state = run([started(0), { type: 'ended', ...t(180), reason: 'completed' }]);
     expect(state.active).toBeNull();
     expect(state.completed).toEqual([
       {
@@ -37,6 +41,7 @@ describe('reducePlayerEvent', () => {
         endReason: 'completed',
         sourceType: 'local',
         playlistId: 425,
+        serverId: 'pi-1',
       },
     ]);
   });
@@ -44,9 +49,9 @@ describe('reducePlayerEvent', () => {
   it('excludes paused time', () => {
     const state = run([
       started(0),
-      { type: 'paused', at: at(30) },
-      { type: 'resumed', at: at(90) },
-      { type: 'ended', at: at(120), reason: 'skip' },
+      { type: 'paused', ...t(30) },
+      { type: 'resumed', ...t(90) },
+      { type: 'ended', ...t(120), reason: 'skip' },
     ]);
     expect(state.completed[0]).toMatchObject({ listenedMs: 60_000, endedAtUtc: iso(120), endReason: 'skip' });
   });
@@ -54,9 +59,9 @@ describe('reducePlayerEvent', () => {
   it('excludes buffering time', () => {
     const state = run([
       started(0),
-      { type: 'buffering', at: at(10) },
-      { type: 'resumed', at: at(14) },
-      { type: 'ended', at: at(20), reason: 'completed' },
+      { type: 'buffering', ...t(10) },
+      { type: 'resumed', ...t(14) },
+      { type: 'ended', ...t(20), reason: 'completed' },
     ]);
     expect(state.completed[0].listenedMs).toBe(16_000);
   });
@@ -64,10 +69,10 @@ describe('reducePlayerEvent', () => {
   it('a seek adds no time and buffering after it is excluded', () => {
     const state = run([
       started(0),
-      { type: 'seeked', at: at(5), positionMs: 150_000 },
-      { type: 'buffering', at: at(5) },
-      { type: 'resumed', at: at(7) },
-      { type: 'ended', at: at(37), reason: 'completed' },
+      { type: 'seeked', ...t(5), positionMs: 150_000 },
+      { type: 'buffering', ...t(5) },
+      { type: 'resumed', ...t(7) },
+      { type: 'ended', ...t(37), reason: 'completed' },
     ]);
     expect(state.completed[0].listenedMs).toBe(35_000);
   });
@@ -75,22 +80,22 @@ describe('reducePlayerEvent', () => {
   it('pausing while buffering stays paused until resumed', () => {
     const state = run([
       started(0),
-      { type: 'buffering', at: at(10) },
-      { type: 'paused', at: at(12) },
-      { type: 'checkpoint', at: at(40), positionMs: 10_000 },
-      { type: 'resumed', at: at(50) },
-      { type: 'ended', at: at(55), reason: 'stop' },
+      { type: 'buffering', ...t(10) },
+      { type: 'paused', ...t(12) },
+      { type: 'checkpoint', ...t(40), positionMs: 10_000 },
+      { type: 'resumed', ...t(50) },
+      { type: 'ended', ...t(55), reason: 'stop' },
     ]);
     expect(state.completed[0].listenedMs).toBe(15_000);
   });
 
   it('a duplicate resume while playing changes nothing', () => {
-    const state = run([started(0), { type: 'resumed', at: at(5) }, { type: 'ended', at: at(10), reason: 'completed' }]);
+    const state = run([started(0), { type: 'resumed', ...t(5) }, { type: 'ended', ...t(10), reason: 'completed' }]);
     expect(state.completed[0].listenedMs).toBe(10_000);
   });
 
   it('a new start closes the previous play as new_play', () => {
-    const state = run([started(0), started(42, 'p2', 11), { type: 'ended', at: at(50), reason: 'completed' }]);
+    const state = run([started(0), started(42, 'p2', 11), { type: 'ended', ...t(50), reason: 'completed' }]);
     expect(state.completed.map((r) => [r.id, r.endReason, r.listenedMs])).toEqual([
       ['p1', 'new_play', 42_000],
       ['p2', 'completed', 8_000],
@@ -98,38 +103,48 @@ describe('reducePlayerEvent', () => {
   });
 
   it('interrupted closes the play at that moment', () => {
-    const state = run([started(0), { type: 'interrupted', at: at(25) }]);
+    const state = run([started(0), { type: 'interrupted', ...t(25) }]);
     expect(state.completed[0]).toMatchObject({ endReason: 'interrupted', listenedMs: 25_000, endedAtUtc: iso(25) });
   });
 
   it('ignores events without an active play', () => {
     const events: PlayerEvent[] = [
-      { type: 'paused', at: at(1) },
-      { type: 'resumed', at: at(2) },
-      { type: 'checkpoint', at: at(3), positionMs: 0 },
-      { type: 'ended', at: at(4), reason: 'skip' },
+      { type: 'paused', ...t(1) },
+      { type: 'resumed', ...t(2) },
+      { type: 'checkpoint', ...t(3), positionMs: 0 },
+      { type: 'ended', ...t(4), reason: 'skip' },
     ];
     expect(run(events)).toEqual(INITIAL_RECORDER);
   });
 
-  it('never accrues negative time when the clock goes backwards', () => {
+  it('accrues on the monotonic clock: a wall-clock jump adds or removes nothing', () => {
     const state = run([
       started(10),
-      { type: 'checkpoint', at: at(20), positionMs: 10_000 },
-      { type: 'checkpoint', at: at(15), positionMs: 11_000 },
-      { type: 'ended', at: at(12), reason: 'completed' },
+      { type: 'checkpoint', at: at(20), mono: t(20).mono, positionMs: 10_000 },
+      // Wall clock set back an hour (NTP, timezone fix); 5 s really passed.
+      { type: 'checkpoint', at: at(20) - 3_600_000, mono: t(25).mono, positionMs: 15_000 },
+      { type: 'ended', at: at(20) - 3_595_000, mono: t(30).mono, reason: 'completed' },
     ]);
-    expect(state.completed[0]).toMatchObject({ listenedMs: 10_000, endedAtUtc: iso(20) });
+    expect(state.completed[0]).toMatchObject({ listenedMs: 20_000, endedAtUtc: iso(20) });
+  });
+
+  it('never accrues negative time if the monotonic clock is rebased lower', () => {
+    const state = run([
+      started(0),
+      { type: 'checkpoint', ...t(10), positionMs: 10_000 },
+      { type: 'checkpoint', at: at(12), mono: 0, positionMs: 12_000 },
+    ]);
+    expect(state.active?.listenedMs).toBe(10_000);
   });
 
   it('checkpoints track position and accrued time', () => {
-    const state = run([started(0), { type: 'checkpoint', at: at(5), positionMs: 5_000 }]);
-    expect(state.active).toMatchObject({ listenedMs: 5_000, accruedUntil: at(5), positionMs: 5_000 });
+    const state = run([started(0), { type: 'checkpoint', ...t(5), positionMs: 5_000 }]);
+    expect(state.active).toMatchObject({ listenedMs: 5_000, accruedUntil: t(5).mono, lastSeenAt: at(5), positionMs: 5_000 });
   });
 
   it('does not mutate the previous state', () => {
     const before = run([started(0)]);
-    reducePlayerEvent(before, { type: 'ended', at: at(9), reason: 'completed' });
+    reducePlayerEvent(before, { type: 'ended', ...t(9), reason: 'completed' });
     expect(before.active).not.toBeNull();
     expect(before.completed).toEqual([]);
   });
@@ -145,13 +160,21 @@ describe('takeCompleted', () => {
   });
 });
 
+describe('rebaseActive', () => {
+  it('a new runtime keeps listened time, restarts the monotonic base, and follows the native state', () => {
+    const before = run([started(0), { type: 'checkpoint', ...t(30), positionMs: 30_000 }]).active;
+    const after = before ? rebaseActive(before, { at: at(100), mono: 7 }, false) : null;
+    expect(after).toMatchObject({ listenedMs: 30_000, accruedUntil: 7, lastSeenAt: at(100), status: 'paused' });
+  });
+});
+
 describe('recoverAfterCrash', () => {
   it('ends the play at the last checkpoint with the time listened so far', () => {
     const persisted = run([
       started(0),
-      { type: 'paused', at: at(20) },
-      { type: 'resumed', at: at(30) },
-      { type: 'checkpoint', at: at(65), positionMs: 55_000 },
+      { type: 'paused', ...t(20) },
+      { type: 'resumed', ...t(30) },
+      { type: 'checkpoint', ...t(65), positionMs: 55_000 },
     ]).active;
     expect(recoverAfterCrash(persisted)).toEqual({
       id: 'p1',
@@ -162,11 +185,12 @@ describe('recoverAfterCrash', () => {
       endReason: 'interrupted',
       sourceType: 'local',
       playlistId: 425,
+      serverId: 'pi-1',
     });
   });
 
   it('survives a JSON round trip', () => {
-    const persisted = run([started(0), { type: 'checkpoint', at: at(5), positionMs: 5_000 }]).active;
+    const persisted = run([started(0), { type: 'checkpoint', ...t(5), positionMs: 5_000 }]).active;
     const restored = JSON.parse(JSON.stringify(persisted));
     expect(recoverAfterCrash(restored)?.listenedMs).toBe(5_000);
   });

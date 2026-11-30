@@ -9,6 +9,8 @@ import type { Track } from '@music-minion/shared';
 /** Decision 4 `apiReachable` (validated /health, manual Offline toggle forces false). */
 export interface ConnectivityPort {
   isApiReachable: () => boolean;
+  /** Decision 4 `remoteControlReady`: the sync WebSocket is connected. */
+  isRemoteControlReady: () => boolean;
   /** Called with the new value on every change. Returns an unsubscribe. */
   subscribe: (listener: (reachable: boolean) => void) => () => void;
 }
@@ -22,8 +24,18 @@ export interface PreparedPlaylistsPort {
   getPreparedPlaylist: (playlistId: number) => Promise<PreparedPlaylist | null>;
 }
 
-/** Durable outbox append (Decision 2). Resolves once the entry is on disk. */
-export type EnqueueCommand = (kind: string, payload: unknown, entityKeys: readonly string[]) => Promise<void>;
+export interface EnqueueOpts {
+  /** Stable command id: re-appending the same id is a no-op (idempotent retry). */
+  readonly id?: string;
+  /** Identity of the server the data came from; defaults to the known server id. */
+  readonly serverId?: string;
+}
+
+/**
+ * Durable outbox append (Decision 2). Resolves once the entry is on disk;
+ * rejects when it can't be appended (e.g. no server identity known yet).
+ */
+export type EnqueueCommand = (kind: string, payload: unknown, entityKeys: readonly string[], opts?: EnqueueOpts) => Promise<void>;
 
 /** Small named text files under one directory in Paths.document. */
 export interface FileStore {

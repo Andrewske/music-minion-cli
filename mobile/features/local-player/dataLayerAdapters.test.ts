@@ -19,6 +19,16 @@ describe('connectivityPort', () => {
     store.setState({ manualOffline: true });
     expect(seen).toEqual([true, false]);
   });
+
+  it('remote control is ready only with the WebSocket connected and not forced offline', () => {
+    const store = fakeStore();
+    const port = connectivityPort(store);
+    expect(port.isRemoteControlReady()).toBe(false);
+    store.setState({ wsStatus: 'connected' });
+    expect(port.isRemoteControlReady()).toBe(true);
+    store.setState({ manualOffline: true });
+    expect(port.isRemoteControlReady()).toBe(false);
+  });
 });
 
 describe('preparedPlaylistsPort', () => {
@@ -50,9 +60,15 @@ describe('snapshotTrackToTrack', () => {
 });
 
 describe('outboxEnqueue', () => {
-  it('forwards to the outbox and resolves void', async () => {
+  it('forwards to the outbox (with the stable id and server identity) and resolves void', async () => {
     const enqueue = vi.fn(async () => ({ id: 'e1' }));
-    await expect(outboxEnqueue(enqueue)('play.record', { a: 1 }, ['play'])).resolves.toBeUndefined();
-    expect(enqueue).toHaveBeenCalledWith('play.record', { a: 1 }, ['play']);
+    const opts = { id: 'play-1', serverId: 'pi-1' };
+    await expect(outboxEnqueue(enqueue)('play.record', { a: 1 }, ['play:play-1'], opts)).resolves.toBeUndefined();
+    expect(enqueue).toHaveBeenCalledWith('play.record', { a: 1 }, ['play:play-1'], opts);
+  });
+
+  it('passes an append rejection through (the caller keeps the play)', async () => {
+    const enqueue = vi.fn(async () => { throw new Error('no server id'); });
+    await expect(outboxEnqueue(enqueue)('play.record', {}, ['play:x'])).rejects.toThrow('no server id');
   });
 });

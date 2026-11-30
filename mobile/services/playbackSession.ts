@@ -4,25 +4,22 @@
  *
  * Local mode: the press goes to the local driver (one path with the UI
  * buttons and native events). Server mode: performDefault() keeps today's
- * native behaviour exactly.
+ * native behaviour exactly. Either way the press waits for the local restore
+ * (routeByOwner): right after a headless boot the in-memory owner is still
+ * the default 'server' while the persisted owner may be local.
  */
 import TrackPlayer from '@rntp/player';
 import type { RemoteCommand } from '@rntp/player';
 import { setupPlayerOnce } from './playerSetup';
-import { initLocalPlayer, localDeps, localOwnsPlayback } from '../stores/localPlayer';
+import { initLocalPlayer, localDeps, routeByOwner } from '../stores/localPlayer';
 import { localNext, localPrev } from '../features/local-player/localDriver';
 import type { LocalDriverDeps } from '../features/local-player/localDriver';
 
 let started = false;
 
 const localOr = (action: (deps: LocalDriverDeps) => Promise<void>) =>
-  (command: RemoteCommand): Promise<void> => {
-    if (!localOwnsPlayback()) {
-      command.performDefault();
-      return Promise.resolve();
-    }
-    return action(localDeps);
-  };
+  (command: RemoteCommand): Promise<void> =>
+    routeByOwner(() => action(localDeps), async () => { command.performDefault(); });
 
 export function startPlaybackSession(): void {
   if (started) return;

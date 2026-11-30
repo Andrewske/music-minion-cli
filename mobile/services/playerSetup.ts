@@ -25,6 +25,14 @@ export function setupPlayerOnce(): void {
       // handler too: the local player's position + play checkpoints keep
       // running while JS timers are frozen in the background.
       progressSync: { intervalSeconds: 5 },
+      // Boot JS headlessly when the playback service has no JS runtime and a
+      // replayable event (transition, ended, progress) arrives, e.g. the app
+      // was swiped away while playing. index.js is headless-safe: the app tree
+      // loads only when Android runs the 'main' component. Remote presses
+      // with no JS are never replayed by RNTP: they fall back to the native
+      // action (Media3 next/prev on the native window) and the resulting
+      // transition boots JS, which then reconciles (restoreLocal).
+      android: { autoStartJs: true },
     });
     TrackPlayer.setCommands({
       capabilities: [PlayerCommand.PlayPause, PlayerCommand.Next, PlayerCommand.Previous, PlayerCommand.Seek, PlayerCommand.Stop],

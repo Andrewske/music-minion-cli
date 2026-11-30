@@ -14,6 +14,7 @@ import { INITIAL_OWNERSHIP } from './ownership';
 import type { Ownership } from './ownership';
 import { INITIAL_SESSION } from './recorderSession';
 import type { RecorderSession } from './recorderSession';
+import type { TakeoverMark } from './persistence';
 
 export interface DriverRuntime {
   /** Why the current item is about to end, set by the action that ends it. */
@@ -23,6 +24,12 @@ export interface DriverRuntime {
   readonly consecutiveErrors: number;
   /** Sources of the native window, by media id. */
   readonly sources: Readonly<Record<string, PlaybackSource>>;
+  /** Play ids with an outbox append in flight (never appended twice at once). */
+  readonly delivering: readonly string[];
+  /** Why the last append failed; the play stays in the checkpoint for a retry. */
+  readonly deliveryError: string | null;
+  /** `<generation>:<media id>` whose Ended was handled (each terminal state once). */
+  readonly endedFor: string | null;
 }
 
 export interface LocalPlayerState {
@@ -35,10 +42,14 @@ export interface LocalPlayerState {
   /** Persisted state has been read (or there was none). */
   readonly restored: boolean;
   readonly session: RecorderSession;
+  /** Set when local took over a server play; "Resume on server" closes that play with it. */
+  readonly takeover: TakeoverMark | null;
   readonly runtime: DriverRuntime;
 }
 
-export const INITIAL_RUNTIME: DriverRuntime = { pendingReason: null, retriedItemId: null, consecutiveErrors: 0, sources: {} };
+export const INITIAL_RUNTIME: DriverRuntime = {
+  pendingReason: null, retriedItemId: null, consecutiveErrors: 0, sources: {}, delivering: [], deliveryError: null, endedFor: null,
+};
 
 export const INITIAL_LOCAL_STATE: LocalPlayerState = {
   ownership: INITIAL_OWNERSHIP,
@@ -48,6 +59,7 @@ export const INITIAL_LOCAL_STATE: LocalPlayerState = {
   error: null,
   restored: false,
   session: INITIAL_SESSION,
+  takeover: null,
   runtime: INITIAL_RUNTIME,
 };
 

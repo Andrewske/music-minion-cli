@@ -1,24 +1,37 @@
 /**
  * Local player persistence (Decision 3): the queue file is rewritten on
  * every queue/owner change, the position file every 5 s while playing (and
- * on pause, seek and transitions), the active-play file at each recorder
- * checkpoint. Tracks are stored with the queue so a restore never needs the
+ * on pause, seek and transitions), the play checkpoint at each recorder
+ * change. Tracks are stored with the queue so a restore never needs the
  * network or a prepared snapshot.
+ *
+ * The play checkpoint holds the active play AND every completed play not yet
+ * appended to the outbox, so a play survives process death and a failed
+ * append until a durable append succeeds.
  */
 import type { PlayContext, Track } from '@music-minion/shared';
 import { fromPersisted, toPersisted } from '../offline/local-queue/localQueue';
 import type { LocalQueue } from '../offline/local-queue/localQueue';
-import type { ActivePlay } from '../offline/play-recorder/playRecorder';
+import type { ActivePlay, EndReason, PlayRecord } from '../offline/play-recorder/playRecorder';
 import type { PlaybackOwner } from './ownership';
 
 export const QUEUE_FILE = 'queue.json';
 export const POSITION_FILE = 'position.json';
 export const ACTIVE_PLAY_FILE = 'active-play.json';
 
+/** The server play the phone took over from (sent with "Resume on server"). */
+export interface TakeoverMark {
+  readonly endedAtUtc: string;
+  readonly positionMs: number;
+}
+
 export interface PersistedPlayer {
   readonly owner: PlaybackOwner;
+  /** Generation the native items were queued under (reconciled on restore). */
+  readonly generation: number;
   readonly queue: LocalQueue;
   readonly context: PlayContext | null;
+  readonly takeover: TakeoverMark | null;
 }
 
 export interface PersistedPosition {
@@ -39,8 +52,15 @@ const parseJson = (text: string | null): unknown => {
   }
 };
 
-export const serializePlayer = (p: PersistedPlayer): string =>
-  JSON.stringify({ version: 1, owner: p.owner, queue: toPersisted(p.queue), tracks: p.queue.tracks, context: p.context });
+export const serializePlayer = (p: PersistedPlayer): string => JSON.stringify({
+  version: 1, owner: p.owner, generation: p.generation, queue: toPersisted(p.queue), tracks: p.queue.tracks,
+  context: p.context, takeover: p.takeover,
+});
+
+const parseTakeover = (raw: unknown): TakeoverMark | null =>
+  isRecord(raw) && typeof raw.endedAtUtc === 'string' && Number.isInteger(raw.positionMs)
+    ? { endedAtUtc: raw.endedAtUtc, positionMs: raw.positionMs as number }
+    : null;
 
 const isTrack = (v: unknown): v is Track => isRecord(v) && Number.isInteger(v.id) && typeof v.title === 'string';
 
@@ -52,7 +72,8 @@ export const parsePlayer = (text: string | null): PersistedPlayer | null => {
   if (!queue) return null;
   const owner: PlaybackOwner = raw.owner === 'local' ? 'local' : 'server';
   const context = isRecord(raw.context) ? (raw.context as unknown as PlayContext) : null;
-  return { owner, queue, context };
+  const generation = Number.isInteger(raw.generation) ? (raw.generation as number) : 0;
+  return { owner, generation, queue, context, takeover: parseTakeover(raw.takeover) };
 };
 
 export const serializePosition = (p: PersistedPosition): string => JSON.stringify({ version: 1, ...p });
@@ -73,10 +94,47 @@ export const restorePosition = (queue: LocalQueue, pos: PersistedPosition | null
   return { queue: { ...queue, index: pos.index }, positionMs: Math.max(0, pos.positionMs) };
 };
 
-const ACTIVE_KEYS = ['id', 'trackId', 'sourceType', 'startedAt', 'status', 'listenedMs', 'accruedUntil', 'positionMs'];
+export interface PlayCheckpoint {
+  /** Native media id the active play belongs to. */
+  readonly itemId: string | null;
+  readonly active: ActivePlay | null;
+  /** Completed plays not yet appended to the outbox. */
+  readonly completed: readonly PlayRecord[];
+}
 
-export const parseActivePlay = (text: string | null): ActivePlay | null => {
+export const EMPTY_CHECKPOINT: PlayCheckpoint = { itemId: null, active: null, completed: [] };
+
+export const serializeCheckpoint = (c: PlayCheckpoint): string => JSON.stringify({ version: 2, ...c });
+
+const ACTIVE_KEYS = ['id', 'trackId', 'sourceType', 'startedAt', 'status', 'listenedMs', 'accruedUntil', 'positionMs'];
+const RECORD_KEYS = ['id', 'trackId', 'startedAtUtc', 'endedAtUtc', 'listenedMs', 'endReason', 'sourceType'];
+const END_REASONS: ReadonlySet<unknown> = new Set<EndReason>(['completed', 'skip', 'prev', 'new_play', 'stop', 'error', 'interrupted']);
+
+const hasKeys = (raw: unknown, keys: readonly string[]): raw is Record<string, unknown> =>
+  isRecord(raw) && keys.every((k) => k in raw);
+
+/** v1 files (before the monotonic clock) used the wall clock for accruedUntil. */
+const parseActive = (raw: unknown): ActivePlay | null => {
+  if (!hasKeys(raw, ACTIVE_KEYS)) return null;
+  const lastSeenAt = typeof raw.lastSeenAt === 'number' ? raw.lastSeenAt : raw.accruedUntil;
+  const serverId = typeof raw.serverId === 'string' ? raw.serverId : null;
+  const playlistId = Number.isInteger(raw.playlistId) ? raw.playlistId : null;
+  return { ...(raw as unknown as ActivePlay), lastSeenAt: lastSeenAt as number, serverId, playlistId: playlistId as number | null };
+};
+
+const parseRecord = (raw: unknown): PlayRecord | null => {
+  if (!hasKeys(raw, RECORD_KEYS) || typeof raw.id !== 'string' || !END_REASONS.has(raw.endReason)) return null;
+  const serverId = typeof raw.serverId === 'string' ? raw.serverId : null;
+  const playlistId = Number.isInteger(raw.playlistId) ? (raw.playlistId as number) : null;
+  return { ...(raw as unknown as PlayRecord), serverId, playlistId };
+};
+
+/** v2 checkpoint, or a v1 active-play file (no item id: it is closed on restore). */
+export const parseCheckpoint = (text: string | null): PlayCheckpoint => {
   const raw = parseJson(text);
-  if (!isRecord(raw) || !ACTIVE_KEYS.every((k) => k in raw)) return null;
-  return raw as unknown as ActivePlay;
+  if (!isRecord(raw)) return EMPTY_CHECKPOINT;
+  if (raw.version !== 2) return { ...EMPTY_CHECKPOINT, active: parseActive(raw) };
+  const completed = Array.isArray(raw.completed) ? raw.completed.map(parseRecord).filter((r): r is PlayRecord => r !== null) : [];
+  const itemId = typeof raw.itemId === 'string' ? raw.itemId : null;
+  return { itemId, active: parseActive(raw.active), completed };
 };

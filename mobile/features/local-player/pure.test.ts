@@ -7,8 +7,10 @@ import type { LocalPlayerState } from './localPlayerStore';
 import { encodeLocalId, parseItemId } from './mediaIds';
 import { followNative, planTopUp, windowEntries, entryId } from './nativeWindow';
 import { applyIfCurrent, switchOwner, INITIAL_OWNERSHIP } from './ownership';
-import { INITIAL_SESSION, observeItem, observePlaying, observeStop, drainRecords, adoptItem, toPayload } from './recorderSession';
-import { parsePlayer, parsePosition, restorePosition, serializePlayer, serializePosition } from './persistence';
+import { INITIAL_SESSION, observeItem, observePlaying, observeStop, dropDelivered, adoptItem, toPayload } from './recorderSession';
+import {
+  EMPTY_CHECKPOINT, parseCheckpoint, parsePlayer, parsePosition, restorePosition, serializeCheckpoint, serializePlayer, serializePosition,
+} from './persistence';
 import { createWsConnectivity } from './tempAdapters';
 import { track, tracks } from './testHarness';
 import type { LocalQueue } from '../offline/local-queue/localQueue';
@@ -45,9 +47,10 @@ describe('facade', () => {
   it('hides device transfer in local mode; resume shows only local + reachable', () => {
     expect(canTransferDevice('local')).toBe(false);
     expect(canTransferDevice('server')).toBe(true);
-    expect(showResumeOnServer('local', true)).toBe(true);
-    expect(showResumeOnServer('local', false)).toBe(false);
-    expect(showResumeOnServer('server', true)).toBe(false);
+    expect(showResumeOnServer('local', true, true)).toBe(true);
+    expect(showResumeOnServer('local', false, true)).toBe(false);
+    expect(showResumeOnServer('local', true, false)).toBe(false); // WS down: the server can't drive this device
+    expect(showResumeOnServer('server', true, true)).toBe(false);
   });
 
   it('routes transport to the owner', () => {
@@ -114,37 +117,55 @@ describe('native window', () => {
 });
 
 describe('recorder session', () => {
-  const ctx = (at: number, playing = true) => ({ at, reason: 'completed' as const, playing, newId: () => `p${at}` });
-  const info = { trackId: 1, sourceType: 'local_file', playlistId: null };
+  const st = (ms: number): { at: number; mono: number } => ({ at: 1_700_000_000_000 + ms, mono: ms });
+  const ctx = (ms: number, playing = true) => ({ stamp: st(ms), reason: 'completed' as const, playing, newId: () => `p${ms}` });
+  const info = { trackId: 1, sourceType: 'local_file', playlistId: null, serverId: 'pi-1' };
 
-  it('a paused-loaded item starts recording when it starts playing', () => {
+  it('a paused-loaded item starts recording when the native player plays THAT item', () => {
     let s = observeItem(INITIAL_SESSION, { itemId: 'a', info }, ctx(0, false));
     expect(s.recorder.active).toBeNull();
-    s = observePlaying(s, true, 1000, () => 'p');
-    s = observeStop(s, 31_000, 'stop');
-    const { records } = drainRecords(s);
-    expect(records).toHaveLength(1);
-    expect(toPayload(records[0] as never)).toMatchObject({ trackId: 1, listenedMs: 30_000, endReason: 'stop' });
+    s = observePlaying(s, true, 'a', st(1000), () => 'p');
+    s = observeStop(s, st(31_000), 'stop');
+    expect(s.recorder.completed).toHaveLength(1);
+    expect(toPayload(s.recorder.completed[0] as never)).toMatchObject({ trackId: 1, listenedMs: 30_000, endReason: 'stop' });
+  });
+
+  it('playing reported for another native item does not start the pending play', () => {
+    let s = observeItem(INITIAL_SESSION, { itemId: 'a', info }, ctx(0, false));
+    s = observePlaying(s, true, 'b', st(1000), () => 'p');
+    expect(s.recorder.active).toBeNull();
+    expect(s.pending).not.toBeNull();
   });
 
   it('an adopted (server-started) item is never recorded', () => {
-    let s = adoptItem(INITIAL_SESSION, '20', 0);
-    s = observePlaying(s, false, 10, () => 'x');
-    s = observePlaying(s, true, 20, () => 'x');
+    let s = adoptItem(INITIAL_SESSION, '20', st(0));
+    s = observePlaying(s, false, '20', st(10), () => 'x');
+    s = observePlaying(s, true, '20', st(20), () => 'x');
     s = observeItem(s, { itemId: 'L|1|1|30', info: { ...info, trackId: 30 } }, ctx(100));
-    expect(drainRecords(s).records).toHaveLength(0);
+    expect(s.recorder.completed).toHaveLength(0);
     expect(s.recorder.active?.trackId).toBe(30);
   });
 
-  it('payload drops a non-positive playlist id', () => {
-    const r = { id: 'x', trackId: 1, startedAtUtc: 'a', endedAtUtc: 'b', listenedMs: 1, endReason: 'skip' as const, sourceType: 's', playlistId: 0 };
+  it('a delivered play is dropped by id only', () => {
+    let s = observeItem(INITIAL_SESSION, { itemId: 'a', info }, ctx(0));
+    s = observeItem(s, { itemId: 'b', info }, ctx(10));
+    s = observeItem(s, { itemId: 'c', info }, ctx(20));
+    expect(dropDelivered(s, 'p0').recorder.completed.map((r) => r.id)).toEqual(['p10']);
+  });
+
+  it('payload drops a non-positive playlist id and never carries the server id', () => {
+    const r = { id: 'x', trackId: 1, startedAtUtc: 'a', endedAtUtc: 'b', listenedMs: 1, endReason: 'skip' as const, sourceType: 's', playlistId: 0, serverId: 'pi-1' };
     expect(toPayload(r).playlistId).toBeNull();
+    expect(toPayload(r)).not.toHaveProperty('serverId');
   });
 });
 
 describe('persistence parsing', () => {
   it('round-trips the player file and rejects garbage', () => {
-    const p = { owner: 'local' as const, queue: queue([1, 2], 1), context: { type: 'playlist' as const, playlist_id: 3 } };
+    const p = {
+      owner: 'local' as const, generation: 4, queue: queue([1, 2], 1), context: { type: 'playlist' as const, playlist_id: 3 },
+      takeover: { endedAtUtc: '2026-11-30T08:00:00.000Z', positionMs: 42_000 },
+    };
     expect(parsePlayer(serializePlayer(p))).toEqual(p);
     expect(parsePlayer('{"version":1')).toBeNull();
     expect(parsePlayer(null)).toBeNull();
@@ -155,6 +176,20 @@ describe('persistence parsing', () => {
     const pos = parsePosition(serializePosition({ trackId: 2, index: 1, positionMs: 5000, savedAt: 1 }));
     expect(restorePosition(q, pos)).toEqual({ queue: { ...q, index: 1 }, positionMs: 5000 });
     expect(restorePosition(q, { trackId: 9, index: 1, positionMs: 5000, savedAt: 1 }).positionMs).toBe(0);
+  });
+
+  it('round-trips the play checkpoint, dropping malformed records', () => {
+    const record = { id: 'p1', trackId: 1, startedAtUtc: 'a', endedAtUtc: 'b', listenedMs: 5, endReason: 'skip' as const, sourceType: 's', playlistId: 3, serverId: 'pi-1' };
+    const c = { itemId: 'L|1|0|1', active: null, completed: [record] };
+    expect(parseCheckpoint(serializeCheckpoint(c))).toEqual(c);
+    const withJunk = JSON.stringify({ version: 2, itemId: null, active: null, completed: [record, { id: 3 }] });
+    expect(parseCheckpoint(withJunk).completed).toEqual([record]);
+    expect(parseCheckpoint('{"version":2')).toEqual(EMPTY_CHECKPOINT);
+  });
+
+  it('reads a v1 active-play file as an active play with no item id', () => {
+    const v1 = { id: 'p1', trackId: 1, sourceType: 's', playlistId: null, startedAt: 1, status: 'playing', listenedMs: 9, accruedUntil: 10, positionMs: 0 };
+    expect(parseCheckpoint(JSON.stringify(v1))).toMatchObject({ itemId: null, active: { id: 'p1', lastSeenAt: 10, serverId: null }, completed: [] });
   });
 });
 

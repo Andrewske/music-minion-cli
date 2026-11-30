@@ -9,7 +9,7 @@ import type { BackgroundEvent, MediaItem, MediaItemTransitionReason } from '@rnt
 import type { Track } from '@music-minion/shared';
 import { createLocalPlayerStore } from './localPlayerStore';
 import type { LocalDriverDeps, RntpPort } from './localDriver';
-import type { FileStore } from './seams';
+import type { EnqueueCommand, FileStore } from './seams';
 
 export const RNTP_MOCK = {
   Event: {
@@ -33,6 +33,13 @@ export interface FakeRntp extends RntpPort {
   queue: MediaItem[];
   active: number;
   playing: boolean;
+  /** play() was requested; with `autoReady` off, playing waits for ready(). */
+  playWhenReady: boolean;
+  /** True: an item plays the moment it is loaded. False: it buffers until ready(). */
+  autoReady: boolean;
+  state: string;
+  /** The loading item finished buffering. */
+  ready: () => void;
   positionSec: number;
   events: BackgroundEvent[];
   calls: string[];
@@ -45,19 +52,21 @@ const ev = (e: Record<string, unknown>): BackgroundEvent => e as unknown as Back
 
 export function createFakeRntp(): FakeRntp {
   const f: FakeRntp = {
-    queue: [], active: 0, playing: false, positionSec: 0, events: [], calls: [],
+    queue: [], active: 0, playing: false, playWhenReady: false, autoReady: true, state: 'idle', positionSec: 0, events: [], calls: [],
     setMediaItems: (items, start = 0) => {
       f.calls.push('setMediaItems');
       f.queue = [...items];
       f.active = start;
       f.positionSec = 0;
       transition('playlistChanged');
+      load();
     },
     addMediaItems: (items) => { f.calls.push('addMediaItems'); f.queue = [...f.queue, ...items]; },
     removeMediaItems: (from, to) => {
       f.calls.push(`removeMediaItems(${from},${to})`);
       f.queue = f.queue.filter((_, i) => i < from || i >= to);
       if (f.active >= to) f.active -= to - from;
+      if (f.queue.length === 0) f.state = 'ended';
     },
     replaceMediaItem: (i, item) => { f.calls.push(`replaceMediaItem(${i})`); f.queue = f.queue.map((q, j) => (j === i ? item : q)); },
     skipToNext: () => {
@@ -66,10 +75,13 @@ export function createFakeRntp(): FakeRntp {
       f.active += 1;
       f.positionSec = 0;
       transition('seek');
+      load();
     },
     seekTo: (sec) => { f.calls.push(`seekTo(${sec})`); f.positionSec = sec; },
-    play: () => { f.calls.push('play'); setPlaying(true); },
-    pause: () => { f.calls.push('pause'); setPlaying(false); },
+    play: () => { f.calls.push('play'); f.playWhenReady = true; if (f.state !== 'buffering') setPlaying(true); },
+    pause: () => { f.calls.push('pause'); f.playWhenReady = false; setPlaying(false); },
+    ready: () => { f.state = 'ready'; setPlaying(f.playWhenReady); },
+    getPlaybackState: () => f.state as ReturnType<RntpPort['getPlaybackState']>,
     setRepeatMode: () => undefined,
     getQueue: () => f.queue,
     getActiveMediaItemIndex: () => (f.queue.length ? f.active : null),
@@ -81,9 +93,20 @@ export function createFakeRntp(): FakeRntp {
         f.active += 1;
         f.positionSec = 0;
         transition('auto');
-      } else f.events.push(ev({ type: RNTP_MOCK.Event.PlaybackStateChanged, state: 'ended' }));
+        load();
+        return;
+      }
+      f.state = 'ended';
+      f.events.push(ev({ type: RNTP_MOCK.Event.PlaybackStateChanged, state: 'ended' }));
+      setPlaying(false);
     },
   };
+  /** A new item is current: it plays at once, or buffers until ready(). */
+  function load(): void {
+    f.state = f.autoReady ? 'ready' : 'buffering';
+    if (!f.autoReady) setPlaying(false);
+    else if (f.playWhenReady) setPlaying(true);
+  }
   function transition(reason: MediaItemTransitionReason): void {
     f.events.push(ev({ type: RNTP_MOCK.Event.MediaItemTransition, item: f.queue[f.active] ?? null, index: f.active, reason }));
   }
@@ -104,21 +127,34 @@ export function createMemoryFiles(): FileStore & { data: Map<string, string> } {
   };
 }
 
+export type EnqueueMock = ReturnType<typeof vi.fn<EnqueueCommand>>;
+
 export interface Harness {
   deps: LocalDriverDeps;
   rntp: FakeRntp;
   files: ReturnType<typeof createMemoryFiles>;
-  enqueue: ReturnType<typeof vi.fn>;
-  clock: { now: number };
+  enqueue: EnqueueMock;
+  /** `now` is the wall clock; the monotonic clock follows it unless `wallSkew` moves the wall alone. */
+  clock: { now: number; wallSkew: number };
   reachable: { value: boolean };
+  server: { id: string | null };
 }
 
-export function createHarness(opts: { files?: ReturnType<typeof createMemoryFiles> } = {}): Harness {
-  const rntp = createFakeRntp();
+export interface HarnessOptions {
+  files?: ReturnType<typeof createMemoryFiles>;
+  /** Share a native player (JS runtime died, the playback service did not). */
+  rntp?: FakeRntp;
+  /** Play-id prefix; a revived runtime needs its own so ids never collide. */
+  idPrefix?: string;
+}
+
+export function createHarness(opts: HarnessOptions = {}): Harness {
+  const rntp = opts.rntp ?? createFakeRntp();
   const files = opts.files ?? createMemoryFiles();
-  const enqueue = vi.fn(async () => undefined);
-  const clock = { now: 1_000_000 };
+  const enqueue: EnqueueMock = vi.fn<EnqueueCommand>(async () => undefined);
+  const clock = { now: 1_000_000, wallSkew: 0 };
   const reachable = { value: false };
+  const server = { id: 'pi-1' as string | null };
   let id = 0;
   const deps: LocalDriverDeps = {
     store: createLocalPlayerStore(),
@@ -129,11 +165,13 @@ export function createHarness(opts: { files?: ReturnType<typeof createMemoryFile
     isApiReachable: () => reachable.value,
     enqueueCommand: enqueue,
     files,
-    now: () => clock.now,
-    newId: () => `play-${++id}`,
+    now: () => clock.now + clock.wallSkew,
+    monoNow: () => clock.now - 1_000_000 + 3,
+    serverId: () => server.id,
+    newId: () => `${opts.idPrefix ?? 'play'}-${++id}`,
     rng: () => 0,
   };
-  return { deps, rntp, files, enqueue, clock, reachable };
+  return { deps, rntp, files, enqueue, clock, reachable, server };
 }
 
 /** Deliver every pending native event (in order) through `handle`. */
