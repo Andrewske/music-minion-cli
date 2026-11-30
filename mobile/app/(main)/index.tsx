@@ -1,6 +1,8 @@
 /**
  * Home / Track Browser — search tracks, tap to play.
  * FlatList with performance tuning for large libraries.
+ * Offline (API unreachable or manual Offline mode): the prepared playlists
+ * instead, since search and the server queue can't load.
  */
 import { useState, useCallback, useMemo, useRef } from 'react';
 import type { ReactElement } from 'react';
@@ -22,8 +24,33 @@ import { TrackCard } from '../../components/tracks/TrackCard';
 import { TrackActionSheet } from '../../components/tracks/TrackActionSheet';
 import { useTrackActions } from '../../hooks/useTrackActions';
 import { ScreenHeader } from '../../components/ScreenHeader';
+import { AvailableOfflineRow, PreparedPlaylistsList } from '../../components/offline/PreparedPlaylistsList';
+import { selectHomeView } from '../../features/offline/prepared-playlists/preparedPlaylists';
+import { useConnectivityStore } from '../../stores/offlineStores';
 
 export default function HomeScreen(): ReactElement {
+  const view = useConnectivityStore(selectHomeView);
+  const [showPrepared, setShowPrepared] = useState(false);
+  if (view === 'offline') {
+    return (
+      <View className="flex-1 bg-background">
+        <ScreenHeader title="Home" />
+        <PreparedPlaylistsList />
+      </View>
+    );
+  }
+  if (showPrepared) {
+    return (
+      <View className="flex-1 bg-background">
+        <ScreenHeader title="Available offline" onBack={() => setShowPrepared(false)} />
+        <PreparedPlaylistsList />
+      </View>
+    );
+  }
+  return <OnlineHome onShowPrepared={() => setShowPrepared(true)} />;
+}
+
+function OnlineHome({ onShowPrepared }: { onShowPrepared: () => void }): ReactElement {
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -114,6 +141,8 @@ export default function HomeScreen(): ReactElement {
           )}
         </View>
       </View>
+
+      {!isSearching && <AvailableOfflineRow onPress={onShowPrepared} />}
 
       {/* Section header */}
       <View className="px-4 py-2 flex-row justify-between items-center">
