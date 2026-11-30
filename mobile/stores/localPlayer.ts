@@ -20,6 +20,7 @@ import type { TransportActions } from '../features/local-player/facade';
 import { createMemoryOutbox, createWsConnectivity, noPreparedPlaylists } from '../features/local-player/tempAdapters';
 import { expoFileStore } from '../features/local-player/fileStore';
 import { dropFailedLocalFile, resolvePlaybackUri, resolveStreamSource } from '../services/playbackSource';
+import type { PlaybackSource } from '../services/playbackSource';
 import { usePlayerStore } from './playerStore';
 import { useLocalLibraryStore } from './localLibraryStore';
 
@@ -32,10 +33,22 @@ export const useLocalPlayerStore = createLocalPlayerStore();
 
 const isApiReachable = (): boolean => connectivity.isApiReachable();
 
+/**
+ * Never throws: a headless start (lockscreen press, no UI) has no API client,
+ * so a track without a local file gets an unplayable URL and is skipped.
+ */
+function resolveSafely(track: Track): PlaybackSource {
+  try {
+    return resolvePlaybackUri(track);
+  } catch {
+    return { kind: 'stream', url: `about:blank#${track.id}`, relpath: null };
+  }
+}
+
 export const localDeps: LocalDriverDeps = {
   store: useLocalPlayerStore,
   rntp: TrackPlayer,
-  resolve: resolvePlaybackUri,
+  resolve: resolveSafely,
   streamSource: resolveStreamSource,
   dropLocalFile: dropFailedLocalFile,
   isApiReachable,
