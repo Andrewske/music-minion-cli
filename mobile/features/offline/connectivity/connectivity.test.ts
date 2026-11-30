@@ -21,15 +21,21 @@ const FAIL = { ok: false, error: 'timeout' } as const;
 const online: ConnectivityState = applyProbe(INITIAL_CONNECTIVITY, OK, 1);
 
 describe('parseHealth', () => {
+  it('a healthy body without server_id is reachable but not drainable', () => {
+    expect(parseHealth({ status: 'healthy', server_id: null })).toEqual({ ok: true, serverId: null });
+    expect(parseHealth({ status: 'healthy', server_id: '' })).toEqual({ ok: true, serverId: null });
+    const next = applyProbe(INITIAL_CONNECTIVITY, { ok: true, serverId: null }, 1);
+    expect(isApiReachable(next)).toBe(true);
+    expect(reachableServerId(next)).toBeNull();
+  });
+
   it('accepts healthy/ok with a server_id', () => {
     expect(parseHealth({ status: 'healthy', server_id: 'abc' })).toEqual({ ok: true, serverId: 'abc' });
     expect(parseHealth({ status: 'ok', server_id: 'abc' })).toEqual({ ok: true, serverId: 'abc' });
   });
 
-  it('rejects unhealthy bodies, missing server_id and non-JSON shapes', () => {
+  it('rejects unhealthy bodies and non-JSON shapes', () => {
     expect(parseHealth({ status: 'unhealthy', error: 'db' }).ok).toBe(false);
-    expect(parseHealth({ status: 'healthy', server_id: null }).ok).toBe(false);
-    expect(parseHealth({ status: 'healthy', server_id: '' }).ok).toBe(false);
     expect(parseHealth('<html>captive portal</html>').ok).toBe(false);
     expect(parseHealth(null).ok).toBe(false);
   });

@@ -25,7 +25,7 @@ export interface ConnectivityState {
 }
 
 export type ProbeResult =
-  | { readonly ok: true; readonly serverId: string }
+  | { readonly ok: true; readonly serverId: string | null }
   | { readonly ok: false; readonly error: string };
 
 export const FAILURES_TO_OFFLINE = 2;
@@ -49,21 +49,25 @@ const HEALTHY_STATUSES: ReadonlySet<unknown> = new Set(['ok', 'healthy']);
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
 
-/** `/health` body -> probe result. Needs a healthy status and a non-empty server_id. */
+/**
+ * `/health` body -> probe result. A healthy status means reachable (reads
+ * work). A missing server_id only stops the outbox from draining: replaying
+ * against an unidentified server is unsafe, but a broken id file on the pi
+ * must not take the whole app offline.
+ */
 export const parseHealth = (body: unknown): ProbeResult => {
   if (!isRecord(body) || !HEALTHY_STATUSES.has(body.status)) {
     return { ok: false, error: `/health: unhealthy body ${JSON.stringify(body)}` };
   }
   const id = body.server_id;
-  if (typeof id !== 'string' || id.length === 0) {
-    return { ok: false, error: '/health: healthy but server_id missing (old server or unreadable id file)' };
-  }
-  return { ok: true, serverId: id };
+  return { ok: true, serverId: typeof id === 'string' && id.length > 0 ? id : null };
 };
 
 export const applyProbe = (s: ConnectivityState, result: ProbeResult, now: number): ConnectivityState => {
   if (result.ok) {
-    return { ...s, probeReachable: true, consecutiveFailures: 0, serverId: result.serverId, knownServerId: result.serverId, lastProbeAt: now, lastError: null };
+    const knownServerId = result.serverId ?? s.knownServerId;
+    const lastError = result.serverId ? null : '/health: server_id missing; offline changes wait until the pi reports one';
+    return { ...s, probeReachable: true, consecutiveFailures: 0, serverId: result.serverId, knownServerId, lastProbeAt: now, lastError };
   }
   const failures = s.consecutiveFailures + 1;
   const probeReachable = failures >= FAILURES_TO_OFFLINE ? false : s.probeReachable;
