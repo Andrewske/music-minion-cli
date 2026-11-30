@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { ComparisonPair, TrackInfo } from '@music-minion/shared';
-import type { AppliedRecord, OutboxEntry, OutboxEntryState, OutboxLog } from '../offline/outbox/outboxTypes';
+import { EMPTY_LOG, type AppliedRecord, type OutboxEntry, type OutboxEntryState, type OutboxLog } from '../offline/outbox/outboxTypes';
 import type { WireComparisonSnapshot, WireComparisonTrack } from '../offline/snapshots/snapshots';
 import {
   RECORD_KIND,
   UNDO_KIND,
+  coverageBlockReason,
   nextOfflinePair,
   offlineProgress,
   onDeviceIds,
@@ -173,5 +174,19 @@ describe('applied journal in the projection', () => {
         { ...applied(record('r9', 3, 4, 3, 'done')), serverId: 'other' }],
     };
     expect(pendingForProjection(l, 7, [], 'pi')).toEqual([]);
+  });
+});
+
+describe('coverage loss blocks offline comparison (round 3)', () => {
+  const lost = { ...EMPTY_LOG, coverageLost: [{ serverId: 'srv', entityKey: 'playlist:7', lostAtMark: 3 }] };
+
+  it('refuses a snapshot whose playlist lost journal records until it is refreshed', () => {
+    expect(coverageBlockReason(lost, 'srv', 7)).toMatch(/refresh it while online/i);
+  });
+
+  it('other playlists and other servers are unaffected', () => {
+    expect(coverageBlockReason(lost, 'srv', 8)).toBeNull();
+    expect(coverageBlockReason(lost, 'other', 7)).toBeNull();
+    expect(coverageBlockReason(EMPTY_LOG, 'srv', 7)).toBeNull();
   });
 });

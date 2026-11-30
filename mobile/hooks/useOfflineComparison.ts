@@ -10,6 +10,7 @@ import Toast from 'react-native-toast-message';
 import {
   RECORD_KIND,
   UNDO_KIND,
+  coverageBlockReason,
   nextOfflinePair,
   onDeviceIds,
   pendingForProjection,
@@ -22,7 +23,7 @@ import type { OfflinePairResult, SessionVote } from '../features/comparison/offl
 import { parseStoredComparison } from '../features/offline/snapshots/refresh';
 import { comparisonFile } from '../features/offline/snapshots/snapshots';
 import type { WireComparisonSnapshot } from '../features/offline/snapshots/snapshots';
-import { enqueueCommand, outboxService, readPreparedFile, useOutboxStore } from '../stores/offlineStores';
+import { enqueueCommand, outboxDrainer, outboxService, readPreparedFile, useOutboxStore } from '../stores/offlineStores';
 import { useLocalLibraryStore } from '../stores/localLibraryStore';
 
 export type OfflineSessionState =
@@ -66,6 +67,8 @@ async function loadSession(playlistId: number): Promise<OfflineSessionState> {
   try {
     // readPreparedFile returns only files stamped for the known server.
     const { snapshot, serverId } = parseStoredComparison(await readPreparedFile(comparisonFile(playlistId)), playlistId);
+    const blocked = coverageBlockReason(await outboxDrainer.getLog(), serverId, playlistId);
+    if (blocked !== null) return { status: 'error', message: blocked };
     await useLocalLibraryStore.getState().hydrate().catch(() => undefined);
     const onDevice = onDeviceIds(snapshot, useLocalLibraryStore.getState().lookup);
     return pickFor(playlistId, { snapshot, serverId, onDevice, votes: [] });

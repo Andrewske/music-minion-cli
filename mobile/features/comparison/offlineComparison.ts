@@ -11,7 +11,7 @@ import { DEFAULT_RATING } from '../offline/comparisons/elo';
 import { toComparisonSnapshot } from '../offline/snapshots/snapshots';
 import type { WireComparisonSnapshot, WireComparisonTrack } from '../offline/snapshots/snapshots';
 import { newlyApplied } from '../offline/outbox/appliedJournal';
-import { appliedOf } from '../offline/outbox/outbox';
+import { appliedOf, coverageLost } from '../offline/outbox/outbox';
 import type { AppliedRecord, OutboxEntry, OutboxEntryState, OutboxLog } from '../offline/outbox/outboxTypes';
 
 export const RECORD_KIND = 'comparison.record';
@@ -177,3 +177,14 @@ export const settledComparisonPlaylists = (prev: OutboxLog, next: OutboxLog): nu
   const ids = settled.map((r) => (isRecord(r.payload) && typeof r.payload.playlistId === 'number' ? r.payload.playlistId : null));
   return [...new Set(ids.filter((id): id is number => id !== null))];
 };
+
+/**
+ * Offline comparison needs every applied vote either in the snapshot or in
+ * the journal. When the journal cap dropped unacked votes of this playlist,
+ * the pair picker and ratings would silently forget them: refuse until a
+ * fresh snapshot is read (which clears the mark).
+ */
+export const coverageBlockReason = (log: OutboxLog, serverId: string, playlistId: number): string | null =>
+  coverageLost(log, serverId, playlistEntityKeys(playlistId)[0])
+    ? 'Some synced votes for this playlist are no longer tracked on the phone. Refresh it while online before comparing offline.'
+    : null;
