@@ -25,6 +25,7 @@ export interface TracksPageTrack {
   readonly id: number;
   readonly title: string;
   readonly artist?: string | null;
+  readonly duration?: number | null;
   readonly library_relpath?: string | null;
 }
 
@@ -56,6 +57,7 @@ const toTrack = (t: TracksPageTrack): SnapshotTrack => ({
   id: t.id,
   title: t.title,
   artist: t.artist ?? null,
+  duration: t.duration ?? null,
   libraryRelpath: t.library_relpath ?? null,
 });
 

@@ -19,6 +19,8 @@ export interface SnapshotTrack {
   readonly id: number;
   readonly title: string;
   readonly artist: string | null;
+  /** Seconds; optional so snapshots written before it was added still parse. */
+  readonly duration?: number | null;
   readonly libraryRelpath: string | null;
 }
 

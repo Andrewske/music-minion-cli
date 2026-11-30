@@ -2,9 +2,8 @@
  * App instance of the local player: store, driver deps and controller,
  * wired to RNTP, expo-file-system and the seam adapters.
  *
- * SEAMS (feat/offline-data-layer): swap `connectivity`, `prepared` and
- * `outbox.enqueue` below for the real connectivity store, prepared playlist
- * snapshots and file-backed outbox. Nothing else changes.
+ * Seams are wired to the offline data layer: connectivity store, prepared
+ * playlist snapshots and the file-backed outbox (dataLayerAdapters.ts).
  */
 import TrackPlayer from '@rntp/player';
 import { getDefaultApiClient } from '@music-minion/shared';
@@ -17,17 +16,18 @@ import type { LocalDriverDeps } from '../features/local-player/localDriver';
 import { maybeTakeOver, playTracks, resumeOnServer, watchConnectivity } from '../features/local-player/controller';
 import type { ControllerDeps, PlayRequestBody } from '../features/local-player/controller';
 import type { TransportActions } from '../features/local-player/facade';
-import { createMemoryOutbox, createWsConnectivity, noPreparedPlaylists } from '../features/local-player/tempAdapters';
+import { connectivityPort, outboxEnqueue, preparedPlaylistsPort } from '../features/local-player/dataLayerAdapters';
+import { readJsonFile } from '../features/offline/storage/jsonFile';
+import { enqueueCommand, useConnectivityStore } from './offlineStores';
 import { expoFileStore } from '../features/local-player/fileStore';
 import { dropFailedLocalFile, resolvePlaybackUri, resolveStreamSource } from '../services/playbackSource';
 import type { PlaybackSource } from '../services/playbackSource';
 import { usePlayerStore } from './playerStore';
 import { useLocalLibraryStore } from './localLibraryStore';
 
-// ── seams (temporary adapters) ───────────────────────────────────────────
-export const connectivity = createWsConnectivity();
-export const outbox = createMemoryOutbox();
-const prepared = noPreparedPlaylists;
+// ── seams: offline data layer ────────────────────────────────────────────
+export const connectivity = connectivityPort(useConnectivityStore);
+const prepared = preparedPlaylistsPort(readJsonFile);
 
 export const useLocalPlayerStore = createLocalPlayerStore();
 
@@ -52,7 +52,7 @@ export const localDeps: LocalDriverDeps = {
   streamSource: resolveStreamSource,
   dropLocalFile: dropFailedLocalFile,
   isApiReachable,
-  enqueueCommand: outbox.enqueue,
+  enqueueCommand: outboxEnqueue(enqueueCommand),
   files: expoFileStore,
   now: () => Date.now(),
   newId: () => crypto.randomUUID(),

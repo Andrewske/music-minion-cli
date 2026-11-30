@@ -13,7 +13,6 @@ import Toast from 'react-native-toast-message';
 import { createApiClient, setDefaultApiClient } from '@music-minion/shared';
 import { hydrateStorage } from '../stores/playerStore';
 import { useLocalLibraryStore } from '../stores/localLibraryStore';
-import { connectivity } from '../stores/localPlayer';
 import { useServerUrl } from '../hooks/useServerUrl';
 import { useSyncWebSocket } from '../hooks/useSyncWebSocket';
 import { useOfflineRuntime } from '../hooks/useOfflineRuntime';
@@ -69,9 +68,6 @@ function AppContent() {
 
   // WebSocket sync for player + device state
   const { status, retry } = useSyncWebSocket({ serverUrl });
-  // TEMPORARY reachability source for the local player until the data
-  // layer's connectivity store lands (see stores/localPlayer.ts SEAMS).
-  useEffect(() => connectivity.reportWsStatus(status), [status]);
   const connection = useMemo(() => ({ status, retry }), [status, retry]);
 
   // Offline data layer: /health probes, onlineManager, outbox drains, snapshot refresh.
