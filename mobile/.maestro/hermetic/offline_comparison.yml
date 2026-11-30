@@ -68,9 +68,24 @@ appId: com.musicminion.app
     id: "comparison-session-progress"
     text: "Offline · No votes yet"
 
-# A/B plays the local file through the local player.
+# A/B plays the local file through the local player. The card toggles: if
+# A's track is already the playing local item (11_offline_local leaves its
+# last track playing, and the takeover keeps it), the first tap pauses it, so
+# tap once more to resume.
 - tapOn:
     id: "comparison-card-a"
+- extendedWaitUntil:
+    visible:
+      id: "comparison-card-a-playing"
+    timeout: 10000
+    optional: true
+- runFlow:
+    when:
+      notVisible:
+        id: "comparison-card-a-playing"
+    commands:
+      - tapOn:
+          id: "comparison-card-a"
 - extendedWaitUntil:
     visible:
       id: "comparison-card-a-playing"
@@ -112,8 +127,9 @@ appId: com.musicminion.app
 
 # ── outbox: the 3 votes (the undone one was discarded) plus the A/B ──
 # preview plays. Previews play through the local player, which records each
-# finished play as play.record in the same outbox; how many depends on
-# whether card A's track changes between pairs, so allow 1-4 of them. The
+# finished play as play.record in the same outbox. Each pair change (votes
+# and the undo) ends the running preview, so expect 1-5 of them (5 seen on
+# the final combined build). The
 # exact vote count is the "3 votes this session" check above plus the
 # backend query in the header.
 - runFlow:
@@ -125,7 +141,7 @@ appId: com.musicminion.app
       id: "settings-pending-changes"
 - assertVisible:
     id: "settings-pending-changes"
-    text: "Pending changes \\([4-7]\\)"
+    text: "Pending changes \\([4-8]\\)"
 
 # ── reconnect: the outbox drains to the backend ────────────────────────
 - setAirplaneMode: disabled

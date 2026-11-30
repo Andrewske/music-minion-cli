@@ -391,41 +391,53 @@ Second GPT-6.2 review of the combined offline build, snapshots/outbox/organizer 
 - MEDIUM: generation storage picked/pruned by JSON syntax only, failed a committed write when cleanup failed, and migration could delete an unreadable legacy file. -> the outbox's full schema check decides which generation to read and which older copy to keep; a prune failure after the write is a logged warning; migration deletes a legacy file only after its scoped copy reads back identical, and keeps the legacy index (retrying) until every file moved.
 - MEDIUM: a server switch while online left the new server's queue idle. -> drain + refresh run whenever the validated target changes (`needsResync`), and drain backoff belongs to the server that failed.
 
-## E2E results (combined build, 2026-11-30)
+## E2E results (final combined build, 2026-11-30)
 
-One release APK from `fix/offline-integration-e2e` (`EXPO_PUBLIC_API_URL=http://10.0.2.2:8642/api`, `EXPO_PUBLIC_E2E=1`) on `mm_test` (`-memory 4096`, animations off, one `maestro test` process per flow).
+One release APK from `fix/offline-final-e2e` (base `feat/offline-integration` at 9d2c250, so #148-#152 and #154 are in), built with `EXPO_PUBLIC_API_URL=http://10.0.2.2:8642/api` and `EXPO_PUBLIC_E2E=1`. Ran on `mm_test` (`-memory 4096`, animations off, `MAESTRO_DRIVER_STARTUP_TIMEOUT=120000`, one `maestro test` process per flow). No pi access. The previous run (PR #153) covered the build before #148-#152 and #154.
 
 **Setup.**
-- Backend: a scratch copy of `~/backups/music-minion/laptop-20261021-200948.db` (migrated v69 -> v79 on startup), uvicorn on `:8642` with `MUSIC_MINION_DB_PATH` set and `sc_feed_worker.start_feed_worker` stubbed to a no-op. No pi access.
-- Seed: `mobile/.maestro/hermetic/seed_combined.sql`.
+- Backend: a scratch copy of `~/backups/music-minion/laptop-20261021-200948.db`, migrated v69 -> v81 on startup. Uvicorn on `:8642` with `MUSIC_MINION_DB_PATH` set, an empty `XDG_DATA_HOME`, and `web.backend.sc_feed_worker.start_feed_worker` stubbed to a no-op.
+- Seed: `mobile/.maestro/hermetic/seed_combined.sql`, applied after the first startup.
   - "E2E Compare" (id 3, manual, pinned, 5 tracks) is the offline picker's first row.
   - "E2E Organizer" (id 5, 8 tracks, newest activity) has an active session with two unlinked buckets.
   - Default offline selection is 2026 + E2E Compare.
-- Device: the 8 seeded files pushed to `/sdcard/Music/<library_relpath>`. New flow `hermetic/setup_local_music.yml` picks `/sdcard/Music` through the SAF picker. Run it after install and after anything that clears state.
+  - To rerun `organizer_offline` on the same DB: `DELETE FROM bucket_tracks WHERE bucket_id LIKE 'e2e%'`.
+  - "E2E Compare" has only 10 pairs and each `offline_comparison` run uses 3-4, so the third run on one DB ends in "Ranking complete". Reset with `DELETE FROM playlist_comparison_history WHERE playlist_id = 3; DELETE FROM playlist_elo_ratings WHERE playlist_id = 3` (with Pending changes at 0).
+- Device: the 8 seeded files pushed to `/sdcard/Music/<library_relpath>` (config root `~/Music`, so paths start at `EDM/`). `hermetic/setup_local_music.yml` picks `/sdcard/Music` through the SAF picker. Run it after install and after anything that clears state.
+- `adb shell pm clear com.musicminion.app` before the run when the device has data from an earlier backend. Otherwise the old install's crashed play shows up as "Other server · play.record" under Pending changes, and `offline_comparison` fails its "Pending changes (0)" precheck. Holding it is correct, since the play belongs to the old server's id.
+- Flows that write data need `-e MM_HERMETIC_BACKEND=1`.
 
-**Flows (final APK, all passing):** 00, 02, 05, 06, 08, 09, 10, 11_offline_local, hermetic/offline_comparison, hermetic/organizer_offline.
+**Flows (final APK, all passing; the clean `pm clear` run in suite order caught the `offline_comparison` toggle issue below, and 11 -> offline_comparison passed after the fix):** 00, 02, 05, 06, 08, 09, 10, 11_offline_local, hermetic/offline_comparison, hermetic/organizer_offline, and the new process-death pair through `mobile/scripts/e2e-process-death.sh` (crash and force-stop).
 
 **Backend state checked after the offline flows.**
-- 11: one `radio_history` row per offline play (prev, completed, the crashed play closed as `interrupted`, the restored play closed as `stop` at handback), all with the phone's offline timestamps. Pending changes reached 0.
-- Comparisons: 3 `playlist_comparison_history` rows on playlist 3 with the offline vote times. The undone vote never reached the server.
-- Organizer: 3 `bucket_tracks` rows in "Keep" and 3 applied `bucket.assign` receipts. `assigned_count` is 3.
+- 11: one imported `radio_history` row per local play, each with `client_play_id` set and the phone's timestamps: prev, completed, the play killed by `stopApp` closed as `interrupted`, and the restored play closed as `stop` at handback. The server row of the taken-over track was closed at the takeover mark (`previousPlayEndedAtUtc`). The few seconds the phone played that track after takeover are not recorded. That matches the design: the takeover item belongs to the server.
+- Comparisons: 3 `playlist_comparison_history` rows on playlist 3 per run, with the offline vote times. The undone vote never reached the server. Each pair change ended the running A/B preview, which produced 5 imported `play.record` rows per run (`new_play`, about 2 s each). The last preview of a run comes back as `interrupted` at the next launch.
+- Organizer: 3 `bucket_tracks` rows in "Keep", 3 applied `bucket.assign` receipts, `assigned_count` 3.
+- Pending changes reached 0 after each offline flow.
+
+**New: process death while local playback runs in the background** (`hermetic/process_death/*.yml` + `scripts/e2e-process-death.sh`). Part 1 plays online, goes offline so the phone takes over, skips once so the current item is a play the phone records itself, lets it pass 0:20, and presses Home. The script then kills the process. Part 2 opens the app without another force-stop. It checks that the queue is back at slot 2, paused at the checkpoint, and stays put for 6 s. Then it checks that play resumes from there, and it hands back to the server.
+- `am kill` and `am kill-all` do nothing: a process with a playing foreground service is never killable that way. Maestro's `killApp` is `am kill`, so it can't drive this case.
+- `am crash` kills the process like an LMK kill or a native crash would. Android logs "Scheduling restart of crashed service ... TrackPlayerPlaybackService" and starts a new process with no Activity. That is the headless `index.js` path: the playback session registers, no app tree loads, and no notification shows (the native queue is empty, so no event boots JS). Opening the app then restores the persisted queue paused at the checkpoint (`loadPersisted`). Backend: the crashed play imported as `interrupted` with `position_ms` = the last 5 s checkpoint (24995), then the restored play imported as `stop` at handback.
+- `am force-stop` while backgrounded (Settings > Force stop): no service restart. A cold start restores the same way, with the same rows.
 
 **Fixes.**
-- Cold offline start dropped the restored local queue (11 failed at kill + relaunch). The playback service calls `initLocalPlayer` before the UI's `useOfflineRuntime` has hydrated the connectivity store. `restoreLocal` first enqueues the crashed play, and the outbox threw `no known server identity`, which aborted the whole restore. Two changes:
-  - `initLocalPlayer` now hydrates the connectivity store before restoring.
-  - Crash-play recovery is best effort: on a failed enqueue it keeps `active-play.json` and still restores the queue.
-  - vitest regression in `localDriver.test.ts`.
-- `offline_comparison.yml` asserted exactly 3 pending entries. In the combined build the A/B previews play through the local player, and each finished preview is a `play.record` in the same outbox. It now accepts 4-7. The vote count is still checked by the session counter and the backend query.
+- `offline_comparison.yml` failed on the clean run in suite order. 11 leaves its last track playing, the takeover keeps it, and when that track was card A, the first tap on A paused it (the card toggles a current track, which is intended). The flow now taps A again when A isn't playing after the first tap.
+- `offline_comparison.yml`: the pending range now allows 1-5 preview plays (`[4-8]` entries). With #152 every pair change ends a preview, and 5 showed up on every run.
+- `10_background.yml`: the first notification-shade swipe after Home sometimes doesn't open the shade on the headless emulator (1 failure in 4 runs). The flow swipes once more when the title isn't visible.
+- No app or backend code changed. Unit and backend suites: vitest 706/706, `tsc --noEmit` clean, eslint 0 errors (3 old warnings), pytest `web/backend/tests tests/web` 878 passed.
 
-**Found, not changed (needs a decision).**
-- (Resolved by #148: imported rows are flagged and excluded from live dedup.) `start_play`'s 15-minute dedup also matches imported offline rows. If the server starts a track that the phone played offline less than 15 minutes earlier, it reuses that row's id, and the later `end_play` overwrites the imported `ended_at`, `position_ms` and `end_reason` (seen on row 10983: a 1 s offline play became 21:50:38 -> 21:54:13, `new_play`). Live replays inside 15 minutes already merge this way. Should imported rows be exempt from the dedup?
-- The crashed play is closed at its last checkpoint (progress events every 5 s). A kill 3 s into a track records `listenedMs: 0`. This matches the design.
-- A prepared organizer session that was deleted on the server returns 404 on every refresh and is never pruned (seen with a stale session left by an earlier install).
-- Test hygiene: a DocumentsUI picker left behind in the app's task makes `expo-share-intent` restart MainActivity on every launch, which broke flow 10. `am force-stop com.google.android.documentsui` before the run.
+**Found, not changed.**
+- The emulator clock ran 10.7 s behind the host. So local `ended_at` times look about 11 s before the server row that the handback opens. This is a test artifact; phones sync time over NTP. Comparing phone and server timestamps on the emulator needs that offset.
+- `start_play`'s 15-minute dedup still reuses a closed live row (#148 only exempts imported rows). Replaying a track within 15 minutes of an earlier live play reopens that row, and the next end or handback overwrites its `ended_at` and `position_ms`. In this run, row 10979 (11's server play) was rewritten 3 times by the later process-death runs. This merge behavior predates the offline work. It matters more now, because handback closes rows at an exact `previousPlayEndedAtUtc`. Should the dedup skip rows that already have an `ended_at`?
+- The crashed play is closed at its last checkpoint (progress every 5 s), as designed.
+- Still open from the last run: a prepared organizer session deleted on the server returns 404 on every refresh and is never pruned.
+- Test hygiene: `am force-stop com.google.android.documentsui` before the run (a leftover picker made `expo-share-intent` restart MainActivity and broke 10).
 
-**Still on-device only (real Pixel).**
+**Can't be emulated (real Pixel only).**
+- A real LMK kill under memory pressure. `am crash` takes the same restart path, but the timing and Android's restart backoff after repeated kills differ.
+- Swipe-away from recents while playing (by design the service survives and the next transition boots JS headless). Not tested: the recents gesture isn't reliable under Maestro on the headless emulator.
+- Lockscreen and headset next/prev after a headless restart, before the app is opened.
 - SAF picker on the real Syncthing folder.
 - `content://` playback of MP3, M4A, WAV and AIFF.
-- Screen off for 1 h with natural transitions.
-- Lockscreen and headset next/prev.
+- Screen off for 1 h with natural transitions (Doze).
 - Embedded artwork on the lockscreen for local items.
