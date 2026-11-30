@@ -125,12 +125,17 @@ let initPromise: Promise<void> | null = null;
 
 /**
  * Cold start: load the local file index first (restored items must resolve
- * to on-device files, not stream URLs), then restore the local queue and
- * start watching reachability. Memoized.
+ * to on-device files, not stream URLs) and the connectivity prefs (the
+ * outbox needs the known server_id to record the crashed play; this runs
+ * from the playback service, before or without the UI's offline runtime),
+ * then restore the local queue and start watching reachability. Memoized.
  */
 export function initLocalPlayer(): Promise<void> {
   initPromise ??= (async (): Promise<void> => {
-    await useLocalLibraryStore.getState().hydrate().catch(() => undefined);
+    await Promise.all([
+      useLocalLibraryStore.getState().hydrate().catch(() => undefined),
+      useConnectivityStore.getState().hydrate().catch(() => undefined),
+    ]);
     await restoreLocal(localDeps).catch(() => useLocalPlayerStore.setState({ restored: true }));
     watchConnectivity(controllerDeps);
     if (!isApiReachable()) void maybeTakeOver(controllerDeps);

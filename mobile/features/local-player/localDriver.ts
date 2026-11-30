@@ -425,11 +425,22 @@ export async function releaseToServer(deps: LocalDriverDeps): Promise<void> {
   await flushRecords(deps);
 }
 
-/** A play that was active when the process died ends at its last checkpoint. */
+/**
+ * A play that was active when the process died ends at its last checkpoint.
+ * Best effort: a failed enqueue keeps the checkpoint file (the next cold
+ * start retries unless a new play overwrites it) and never blocks the
+ * queue restore.
+ */
 async function recoverActivePlay(deps: LocalDriverDeps): Promise<void> {
   const record = recoverAfterCrash(parseActivePlay(await deps.files.read(ACTIVE_PLAY_FILE)));
+  if (record) {
+    try {
+      await deps.enqueueCommand('play.record', toPayload(record), ['play']);
+    } catch {
+      return;
+    }
+  }
   deps.files.remove(ACTIVE_PLAY_FILE);
-  if (record) await deps.enqueueCommand('play.record', toPayload(record), ['play']);
 }
 
 /**
