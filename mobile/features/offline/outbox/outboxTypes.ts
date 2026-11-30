@@ -52,6 +52,7 @@ export interface OutboxCommand {
   readonly id: string;
   readonly kind: string;
   readonly payload: unknown;
+  readonly entityKeys: readonly string[];
   readonly baseRevision?: number;
   readonly createdAt: string;
   readonly serverId: string;
@@ -63,9 +64,19 @@ export interface OutboxCommand {
  * - applied / duplicate: done (duplicate = receipt already stored).
  * - conflict: precondition failed (stale baseRevision, entity gone).
  * - invalid: validation error; retrying the same command cannot succeed.
- * - mismatch: same id was stored with a different payload hash (422).
+ * - mismatch: same id was stored with a different payload hash.
+ * - unsupported: server doesn't know the kind (older server); no receipt, retry later.
+ * - blocked: skipped because an earlier command in the batch failed on a shared
+ *   entity; no receipt. The earlier failure blocks it client-side too.
  */
-export type CommandResultStatus = 'applied' | 'duplicate' | 'conflict' | 'invalid' | 'mismatch';
+export type CommandResultStatus =
+  | 'applied'
+  | 'duplicate'
+  | 'conflict'
+  | 'invalid'
+  | 'mismatch'
+  | 'unsupported'
+  | 'blocked';
 
 export interface CommandResult {
   readonly id: string;

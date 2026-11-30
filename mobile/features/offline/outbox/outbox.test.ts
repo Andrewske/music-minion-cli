@@ -73,25 +73,23 @@ describe('nextBatch', () => {
     expect(ids(nextBatch(log, 'srv', 2))).toEqual(['a', 'b']);
   });
 
-  it('puts at most one entry per entity chain in a batch', () => {
+  it('lets several entries on one entity share a batch (server blocks dependents)', () => {
     const log = build([
-      { id: 'a', keys: ['bucket:x'] },
-      { id: 'b', keys: ['bucket:x'] },
-      { id: 'c', keys: ['bucket:y'] },
-      { id: 'd', keys: ['bucket:y', 'bucket:x'] },
-      { id: 'e', keys: ['bucket:z'] },
-      { id: 'f', keys: [] },
+      { id: 'a', keys: ['playlist:1'] },
+      { id: 'b', keys: ['playlist:1'] },
+      { id: 'c', keys: ['playlist:1'] },
     ]);
-    expect(ids(nextBatch(log, 'srv', 10))).toEqual(['a', 'c', 'e', 'f']);
+    expect(ids(nextBatch(log, 'srv', 10))).toEqual(['a', 'b', 'c']);
   });
 
-  it('defers transitively so per-entity order holds', () => {
-    const log = build([
-      { id: 'a', keys: ['1'] },
-      { id: 'b', keys: ['1', '2'] },
-      { id: 'c', keys: ['2'] },
+  it('keeps unsupported and blocked results pending with a reason', () => {
+    const log = markSent(build([{ id: 'a', keys: ['1'] }, { id: 'b', keys: ['2'] }]), ['a', 'b']);
+    const next = applyServerResults(log, [
+      { id: 'a', status: 'unsupported' },
+      { id: 'b', status: 'blocked' },
     ]);
-    expect(ids(nextBatch(log, 'srv', 10))).toEqual(['a']);
+    expect(next.entries.map((e) => e.state)).toEqual(['pending', 'pending']);
+    expect(next.entries.every((e) => typeof e.lastError === 'string')).toBe(true);
   });
 
   it('includes sent entries so a lost response resends the same id', () => {
@@ -239,12 +237,13 @@ describe('compact / retry / discard', () => {
 });
 
 describe('toCommand / unsettled', () => {
-  it('strips local bookkeeping from the wire shape', () => {
+  it('strips local bookkeeping but keeps entityKeys on the wire', () => {
     const log = build([{ id: 'a', keys: ['k'] }]);
     expect(toCommand(log.entries[0])).toEqual({
       id: 'a',
       kind: 'bucket.assign',
       payload: { keys: ['k'] },
+      entityKeys: ['k'],
       createdAt: '2026-11-30T12:00:00.000Z',
       serverId: 'srv',
       schemaVersion: 1,

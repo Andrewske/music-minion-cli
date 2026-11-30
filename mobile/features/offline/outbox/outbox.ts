@@ -62,34 +62,18 @@ export const blockedIds = (log: OutboxLog, serverId: string): ReadonlySet<string
 };
 
 /**
- * Keep at most one entry per entity chain in a batch. If an earlier entry
- * conflicts, the server would otherwise apply its dependents in the same
- * request before the phone could block them. Deferral is transitive so seq
- * order holds per entity.
- */
-const onePerEntity = (ordered: readonly OutboxEntry[], limit: number): OutboxEntry[] => {
-  const taken = new Set<string>();
-  const deferred = new Set<string>();
-  const batch: OutboxEntry[] = [];
-  for (const entry of ordered) {
-    if (batch.length >= limit) break;
-    const clash = sharesKey(entry.entityKeys, taken) || sharesKey(entry.entityKeys, deferred);
-    entry.entityKeys.forEach((k) => (clash ? deferred : taken).add(k));
-    if (!clash) batch.push(entry);
-  }
-  return batch;
-};
-
-/**
  * Next commands to send, strictly in seq order. `sent` entries are included:
  * their earlier result was lost, and the server receipt makes a resend safe.
+ * Several entries on the same entity may share a batch: each command carries
+ * its entityKeys, and the server answers `blocked` for any command after a
+ * failure on one of its entities, so dependents never apply past a conflict.
  */
 export const nextBatch = (log: OutboxLog, serverId: string, limit: number): OutboxEntry[] => {
   const blocked = blockedIds(log, serverId);
   const ready = log.entries
     .filter((e) => e.serverId === serverId && isDeliverable(e.state) && !blocked.has(e.id))
     .sort(bySeq);
-  return onePerEntity(ready, limit);
+  return ready.slice(0, limit);
 };
 
 /** Entries written against another server. Never replayed; shown in Sync issues. */
@@ -114,6 +98,8 @@ const STATE_FOR_STATUS: Record<CommandResultStatus, OutboxEntryState> = {
   conflict: 'conflict',
   invalid: 'failed',
   mismatch: 'failed',
+  unsupported: 'pending',
+  blocked: 'pending',
 };
 
 const DEFAULT_ERROR: Record<CommandResultStatus, string | undefined> = {
@@ -122,6 +108,8 @@ const DEFAULT_ERROR: Record<CommandResultStatus, string | undefined> = {
   conflict: 'conflict',
   invalid: 'invalid command',
   mismatch: 'command id reused with a different payload',
+  unsupported: 'server does not know this command yet; retried after a server upgrade',
+  blocked: 'waiting on an earlier failed command for the same item',
 };
 
 const withResult = (entry: OutboxEntry, result: CommandResult): OutboxEntry => {
@@ -171,6 +159,7 @@ export const toCommand = (entry: OutboxEntry): OutboxCommand => ({
   id: entry.id,
   kind: entry.kind,
   payload: entry.payload,
+  entityKeys: entry.entityKeys,
   ...(entry.baseRevision === undefined ? {} : { baseRevision: entry.baseRevision }),
   createdAt: entry.createdAt,
   serverId: entry.serverId,

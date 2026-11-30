@@ -112,11 +112,14 @@ const claimBatch = (rt: Runtime, serverId: string): Promise<OutboxEntry[]> =>
     return { log: markSent(log, batch.map((e) => e.id)), value: batch };
   });
 
+/** Results that leave the entry pending: resending now would just loop. */
+const RETRY_LATER: ReadonlySet<CommandResult['status']> = new Set(['unsupported', 'blocked']);
+
 /** Applies results and compacts; returns how many in-flight entries settled. */
 const recordResults = (rt: Runtime, results: readonly CommandResult[]): Promise<number> =>
   rt.withLog((log) => {
     const sentIds = new Set(log.entries.filter((e) => e.state === 'sent').map((e) => e.id));
-    const settled = results.filter((r) => sentIds.has(r.id)).length;
+    const settled = results.filter((r) => sentIds.has(r.id) && !RETRY_LATER.has(r.status)).length;
     return { log: compact(applyServerResults(log, results)), value: settled };
   });
 
@@ -132,7 +135,7 @@ const sendBatch = async (rt: Runtime, serverId: string): Promise<BatchOutcome> =
   try {
     const results = await withTimeout(rt.deps.send(batch.map(toCommand)), rt.timeoutMs);
     const settled = await recordResults(rt, results);
-    if (settled === 0) return { kind: 'error', sent: 0, error: 'server returned no results for the batch' };
+    if (settled === 0) return { kind: 'error', sent: 0, error: 'no command in the batch settled (unsupported, blocked or missing results)' };
     return { kind: 'progress', sent: settled };
   } catch (error: unknown) {
     return recordError(rt, ids, errorText(error));

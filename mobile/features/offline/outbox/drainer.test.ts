@@ -52,6 +52,20 @@ const assign = (bucket: string): { kind: string; payload: unknown; entityKeys: s
   entityKeys: [`bucket:${bucket}`],
 });
 
+/** Mimics the pi: after a failure, later commands sharing an entity key are `blocked`. */
+const fakeServer = (
+  cmds: readonly OutboxCommand[],
+  statusOf: (c: OutboxCommand) => CommandResult['status'],
+): CommandResult[] => {
+  const failed = new Set<string>();
+  return cmds.map((c) => {
+    const blocked = c.entityKeys.some((k) => failed.has(k));
+    const status = blocked ? 'blocked' : statusOf(c);
+    if (blocked || !['applied', 'duplicate'].includes(status)) c.entityKeys.forEach((k) => failed.add(k));
+    return { id: c.id, status };
+  });
+};
+
 afterEach(() => {
   vi.useRealTimers();
 });
@@ -122,10 +136,7 @@ describe('createDrainer', () => {
   it('retry after a conflict unblocks dependents', async () => {
     let conflictOnce = true;
     const send = async (cmds: readonly OutboxCommand[]): Promise<CommandResult[]> =>
-      cmds.map((c) => {
-        const status = conflictOnce && c.id === 'id-1' ? 'conflict' : 'applied';
-        return { id: c.id, status };
-      });
+      fakeServer(cmds, (c) => (conflictOnce && c.id === 'id-1' ? 'conflict' : 'applied'));
     const drainer = createDrainer(harness({ send }).deps);
     await drainer.enqueue(assign('x'));
     await drainer.enqueue(assign('x'));
@@ -220,6 +231,20 @@ describe('createDrainer', () => {
     const drainer = createDrainer(harness({ send: async () => [] }).deps);
     await drainer.enqueue(assign('a'));
     expect(await drainer.drain()).toMatchObject({ status: 'backoff' });
+  });
+
+  it('sends same-entity entries together and backs off on unsupported', async () => {
+    const send = vi.fn(async (cmds: readonly OutboxCommand[]): Promise<CommandResult[]> =>
+      cmds.map((c) => ({ id: c.id, status: c.kind === 'future.kind' ? 'unsupported' : 'applied' })),
+    );
+    const h = harness({ send });
+    const drainer = createDrainer(h.deps);
+    await drainer.enqueue(assign('x'));
+    await drainer.enqueue(assign('x'));
+    await drainer.enqueue({ kind: 'future.kind', payload: {}, entityKeys: ['z'] });
+    expect(await drainer.drain()).toMatchObject({ status: 'backoff' });
+    expect(send.mock.calls[0][0].map((c) => c.entityKeys)).toEqual([['bucket:x'], ['bucket:x'], ['z']]);
+    expect(h.storage.current().entries.map((e) => [e.id, e.state])).toEqual([['id-3', 'pending']]);
   });
 
   it('discard only removes entries that have not left the phone', async () => {
