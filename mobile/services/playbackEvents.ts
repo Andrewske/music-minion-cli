@@ -37,6 +37,7 @@ import {
 } from '@music-minion/shared';
 import { usePlayerStore } from '../stores/playerStore';
 import { dropFailedLocalFile, loadedLocalSource, resolveStreamSource } from './playbackSource';
+import { handleLocalPlaybackEvent, localOwnsPlayback } from '../stores/localPlayer';
 
 /** Same physical event surfacing twice (dual listeners, fg/bg edge) lands well inside this. */
 const DEDUPE_WINDOW_MS = 1_000;
@@ -126,6 +127,8 @@ function scheduleSkip(erroredTrackId: number | null): void {
     // Re-read state at FIRE time: if the server pruned this dead track
     // (playback:state broadcast with pruned_track_id) it already advanced —
     // firing next() too would double-advance past a good track.
+    // Local took over while the timer ran: the server queue no longer drives RNTP.
+    if (localOwnsPlayback()) return;
     const store = usePlayerStore.getState();
     if (shouldSuppressPrunedSkip(erroredTrackId, store.lastPrunedTrackId, store.lastPrunedAt, Date.now())) {
       return;
@@ -177,6 +180,8 @@ async function resolvePlaybackError(trackId: number | null, now: number): Promis
     usePlayerStore.getState().setPlaybackError(SOUNDCLOUD_REAUTH_MESSAGE);
     return;
   }
+  // The probe can take seconds: a takeover meanwhile owns RNTP now.
+  if (localOwnsPlayback()) return;
   applyErrorPolicy(trackId, now);
 }
 
@@ -214,6 +219,9 @@ function applyErrorPolicy(trackId: number | null, now: number): void {
  * Never rejects (store.next() and the probe swallow their own errors).
  */
 export function handlePlaybackEvent(event: BackgroundEvent): Promise<void> {
+  // Local mode: the local driver owns every event (incl. an Ended that raced
+  // the takeover, which advances the local queue instead of POSTing /next).
+  if (localOwnsPlayback()) return handleLocalPlaybackEvent(event);
   switch (event.type) {
     case Event.PlaybackStateChanged: {
       if (event.state === PlaybackState.Ready) {
@@ -251,5 +259,16 @@ export function registerForegroundPlaybackListeners(): void {
       code: event.code,
       message: event.message,
     })
+  );
+  // Local mode only (server mode ignores them): native queue transitions,
+  // play/pause for play recording, 5 s progress checkpoints.
+  TrackPlayer.addEventListener(Event.MediaItemTransition, (event) =>
+    handlePlaybackEvent({ type: Event.MediaItemTransition, ...event })
+  );
+  TrackPlayer.addEventListener(Event.IsPlayingChanged, (event) =>
+    handlePlaybackEvent({ type: Event.IsPlayingChanged, ...event })
+  );
+  TrackPlayer.addEventListener(Event.PlaybackProgressUpdated, (event) =>
+    handlePlaybackEvent({ type: Event.PlaybackProgressUpdated, ...event })
   );
 }

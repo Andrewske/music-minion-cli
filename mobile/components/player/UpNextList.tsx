@@ -8,17 +8,18 @@ import type { ReactElement } from 'react';
 import { View, Text, Pressable, StyleSheet } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import { Shuffle } from 'lucide-react-native';
-import { usePlayerStore } from '../../stores/playerStore';
 import { TrackArtwork } from './TrackArtwork';
 import { OnDeviceDot } from '../tracks/TrackRow';
 import { useIsOnDevice } from '../../stores/localLibraryStore';
 import { queueInfoLabel, upNextSlice } from '../../features/player/upNext';
+import { usePlayerView, useTransport } from './usePlayerView';
+import { VIEW } from '../../features/local-player/facade';
 import type { UpNextRow } from '../../features/player/upNext';
 
 /** Memoized (no props): re-renders only when queue or queueIndex changes. */
 export const UpNextList = memo(function UpNextList(): ReactElement {
-  const queue = usePlayerStore((s) => s.queue);
-  const queueIndex = usePlayerStore((s) => s.queueIndex);
+  const queue = usePlayerView(VIEW.queue);
+  const queueIndex = usePlayerView(VIEW.queueIndex);
   const { rows, remaining } = upNextSlice(queue, queueIndex);
   return (
     <View testID="now-playing-up-next" style={styles.section}>
@@ -31,11 +32,11 @@ export const UpNextList = memo(function UpNextList(): ReactElement {
 });
 
 function UpNextHeader({ label }: { label: string }): ReactElement {
-  const shuffleEnabled = usePlayerStore((s) => s.shuffleEnabled);
-  const toggleShuffleSmooth = usePlayerStore((s) => s.toggleShuffleSmooth);
+  const shuffleEnabled = usePlayerView(VIEW.shuffle);
+  const { toggleShuffle } = useTransport();
   const handleShuffle = (): void => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    void toggleShuffleSmooth();
+    toggleShuffle();
   };
   return (
     <View style={styles.header}>

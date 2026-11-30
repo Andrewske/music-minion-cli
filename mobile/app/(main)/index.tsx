@@ -16,6 +16,7 @@ import { useQuery } from '@tanstack/react-query';
 import { searchTracks } from '@music-minion/shared';
 import type { Track } from '@music-minion/shared';
 import { usePlayerStore } from '../../stores/playerStore';
+import { playFromContext } from '../../stores/localPlayer';
 import { X } from 'lucide-react-native';
 import { TrackCard } from '../../components/tracks/TrackCard';
 import { TrackActionSheet } from '../../components/tracks/TrackActionSheet';
@@ -26,7 +27,7 @@ export default function HomeScreen(): ReactElement {
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const { currentTrack, play } = usePlayerStore();
+  const { currentTrack } = usePlayerStore();
 
   const handleSearch = useCallback((text: string) => {
     setSearchQuery(text);
@@ -70,11 +71,12 @@ export default function HomeScreen(): ReactElement {
       // rest of the results as an explicit id list — same pattern as the
       // artist page ('feed' context = play these ids in order).
       const trackIds = displayTracks.slice(index).map((t) => t.id);
-      play(track, { type: 'feed', track_ids: trackIds, shuffle: false });
+      void playFromContext(track, { type: 'feed', track_ids: trackIds, shuffle: false }, displayTracks);
     } else {
-      play(track, { type: 'track', start_index: index });
+      // Offline (API unreachable): starts the local player on these tracks.
+      void playFromContext(track, { type: 'track', start_index: index }, displayTracks);
     }
-  }, [play, isSearching, displayTracks]);
+  }, [isSearching, displayTracks]);
   const actions = useTrackActions(handlePlayTrack);
 
   const clearSearch = useCallback(() => {
