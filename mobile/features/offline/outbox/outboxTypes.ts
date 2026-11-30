@@ -5,7 +5,19 @@
  * JSON lines. `nextSeq` lives beside the entries so compaction never reuses a seq.
  */
 
-export type OutboxEntryState = 'pending' | 'sent' | 'done' | 'conflict' | 'failed';
+/**
+ * - pending: not sent yet (or held: see `holdReason`).
+ * - sent: handed to the server, outcome unknown; resent with the same id.
+ * - done: applied; compacted away.
+ * - conflict / failed: the server's receipt says it can't apply. Resending the
+ *   same id only replays that receipt: the user reissues (new id) or discards.
+ * - stale: still `sent` STALE_SENT_AFTER_MS after its first send, so the server may have pruned
+ *   its receipt and a resend could apply twice. Needs reissue or discard.
+ */
+export type OutboxEntryState = 'pending' | 'sent' | 'done' | 'conflict' | 'failed' | 'stale';
+
+/** Why a pending entry is waiting after a send: the server answered without applying it. */
+export type HoldReason = 'unsupported' | 'blocked';
 
 export interface OutboxEntry {
   /** Client uuid; the server receipt key. Never changes across retries. */
@@ -23,6 +35,13 @@ export interface OutboxEntry {
   readonly attempts: number;
   readonly state: OutboxEntryState;
   readonly lastError?: string;
+  /**
+   * ISO-8601 UTC of the first time the drainer handed this entry to the server.
+   * The receipt horizon counts from here: a receipt is created no earlier than
+   * the first send, so later attempts must not reset the clock.
+   */
+  readonly firstSentAt?: string;
+  readonly holdReason?: HoldReason;
   /** Entities the command touches, e.g. `bucket:abc`, `playlist:12`. */
   readonly entityKeys: readonly string[];
 }
@@ -39,6 +58,20 @@ export interface OutboxCommandInput {
   readonly entityKeys: readonly string[];
   readonly baseRevision?: number;
   readonly schemaVersion?: number;
+}
+
+/**
+ * Options for `enqueueCommand(kind, payload, entityKeys, opts?)`.
+ * - serverId: identity of the server the command's data came from (a prepared
+ *   snapshot's serverId, or the server a play started on). Default: the
+ *   connectivity store's knownServerId.
+ * - id: a stable command id from the caller (e.g. the play recorder's play
+ *   id). Appending an id already in the log is a no-op that returns the
+ *   existing entry, so repeated appends are idempotent.
+ */
+export interface EnqueueOptions {
+  readonly serverId?: string;
+  readonly id?: string;
 }
 
 export interface AppendContext {
@@ -83,6 +116,16 @@ export interface CommandResult {
   readonly status: CommandResultStatus;
   readonly error?: string;
 }
+
+/**
+ * The pi prunes command receipts after RECEIPT_RETENTION_DAYS = 90
+ * (web/backend/offline/engine.py). A `sent` entry first sent longer ago
+ * than this horizon becomes `stale` instead of being resent: past 90 days the
+ * receipt may be gone and the server would apply the command again. The
+ * 10-day margin covers clock skew and a late nightly prune.
+ */
+export const STALE_SENT_AFTER_DAYS = 80;
+export const STALE_SENT_AFTER_MS = STALE_SENT_AFTER_DAYS * 24 * 60 * 60 * 1000;
 
 export const EMPTY_LOG: OutboxLog = { nextSeq: 1, entries: [] };
 export const DEFAULT_SCHEMA_VERSION = 1;

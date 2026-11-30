@@ -7,12 +7,14 @@ import {
   discardEntry,
   markSent,
   nextBatch,
+  markStale,
   quarantined,
-  retryEntry,
+  reissueEntry,
+  restoreClaimed,
   toCommand,
   unsettled,
 } from './outbox';
-import { EMPTY_LOG, type OutboxCommandInput, type OutboxLog } from './outboxTypes';
+import { EMPTY_LOG, STALE_SENT_AFTER_MS, type OutboxCommandInput, type OutboxLog } from './outboxTypes';
 
 const NOW = new Date('2026-11-30T12:00:00Z');
 const cmd = (keys: string[], kind = 'bucket.assign'): OutboxCommandInput => ({
@@ -217,22 +219,73 @@ describe('compact / retry / discard', () => {
     expect(ids(compact(log).entries)).toEqual(['b', 'c']);
   });
 
-  it('retry turns a conflict back into pending', () => {
-    const retried = retryEntry(log, 'b');
-    expect(retried.entries[1].state).toBe('pending');
-    expect(ids(nextBatch(retried, 'srv', 10))).toEqual(['b', 'c']);
+  it('reissue gives a conflict a new id, same payload and seq, pending again', () => {
+    const out = reissueEntry(log, 'b', 'b2');
+    expect(out.reissued).toBe(true);
+    expect(out.log.entries[1]).toMatchObject({ id: 'b2', seq: 2, state: 'pending', attempts: 0, payload: { keys: ['k'] } });
+    expect(out.log.entries[1]).not.toHaveProperty('lastError');
+    expect(ids(nextBatch(out.log, 'srv', 10))).toEqual(['b2', 'c']);
   });
 
-  it('retry leaves non-blocking entries alone', () => {
-    expect(retryEntry(log, 'c')).toEqual(log);
+  it('reissue refuses pending, sent, done and missing entries', () => {
+    expect(reissueEntry(log, 'c', 'n').reissued).toBe(false);
+    expect(reissueEntry(markSent(log, ['c']), 'c', 'n').reissued).toBe(false);
+    expect(reissueEntry(log, 'a', 'n').reissued).toBe(false);
+    expect(reissueEntry(log, 'missing', 'n')).toEqual({ log, reissued: false });
   });
 
   it('discard removes pending and conflict entries but never sent or done', () => {
-    expect(discardEntry(log, 'b').removed).toBe(true);
-    expect(discardEntry(log, 'c').removed).toBe(true);
-    expect(discardEntry(log, 'a').removed).toBe(false);
-    expect(discardEntry(markSent(log, ['c']), 'c').removed).toBe(false);
-    expect(discardEntry(log, 'missing').removed).toBe(false);
+    expect(discardEntry(log, 'b', 'srv').result).toEqual({ removed: true });
+    expect(discardEntry(log, 'c', 'srv').result).toEqual({ removed: true });
+    expect(discardEntry(log, 'a', 'srv').result).toMatchObject({ removed: false, reason: 'already applied on the server' });
+    expect(discardEntry(markSent(log, ['c']), 'c', 'srv').result).toMatchObject({ removed: false, reason: expect.stringMatching(/may already be applied/) });
+    expect(discardEntry(log, 'missing', 'srv').result).toMatchObject({ removed: false });
+  });
+
+  it('discard removes a quarantined sent entry: it can never go to this server', () => {
+    const sentC = markSent(log, ['c']);
+    const out = discardEntry(sentC, 'c', 'new-pi');
+    expect(out.result).toEqual({ removed: true });
+    expect(ids(out.log.entries)).toEqual(['a', 'b']);
+  });
+
+  it('discard removes a stale entry', () => {
+    const stale = markStale(markSent(log, ['c'], NOW), new Date(NOW.getTime() + STALE_SENT_AFTER_MS + 1));
+    expect(stale.entries[2]?.state).toBe('stale');
+    expect(discardEntry(stale, 'c', 'srv').result).toEqual({ removed: true });
+  });
+});
+
+describe('append / claim bookkeeping', () => {
+  it('appending an existing id is a no-op (same log object)', () => {
+    const log = build([{ id: 'a', keys: ['k'] }]);
+    expect(appendEntry(log, cmd(['other']), { id: 'a', now: NOW, serverId: 'srv' })).toBe(log);
+  });
+
+  it('markSent stamps firstSentAt once', () => {
+    const later = new Date(NOW.getTime() + 1000);
+    const log = markSent(markSent(build([{ id: 'a', keys: ['k'] }]), ['a'], NOW), ['a'], later);
+    expect(log.entries[0]).toMatchObject({ attempts: 2, firstSentAt: NOW.toISOString() });
+  });
+
+  it('restoreClaimed puts claimed entries back as they were, with the error', () => {
+    const before = build([{ id: 'a', keys: ['k'] }]);
+    const claimed = markSent(before, ['a'], NOW);
+    const restored = restoreClaimed(claimed, before.entries, 'mismatch');
+    expect(restored.entries[0]).toEqual({ ...before.entries[0], lastError: 'mismatch' });
+  });
+
+  it('markStale only touches sent entries past the horizon, falling back to createdAt', () => {
+    const log = markSent(build([{ id: 'a', keys: ['1'] }, { id: 'b', keys: ['2'] }, { id: 'c', keys: ['3'] }]), ['a', 'b']);
+    const recent = { ...log, entries: log.entries.map((e) => (e.id === 'b' ? { ...e, firstSentAt: new Date(NOW.getTime() + STALE_SENT_AFTER_MS).toISOString() } : e)) };
+    const aged = markStale(recent, new Date(NOW.getTime() + STALE_SENT_AFTER_MS + 1));
+    expect(aged.entries.map((e) => e.state)).toEqual(['stale', 'sent', 'pending']);
+    expect(markStale(log, NOW)).toBe(log);
+  });
+
+  it('a stale entry blocks later entries on the same entity', () => {
+    const log = markStale(markSent(build([{ id: 'a', keys: ['k'] }, { id: 'b', keys: ['k'] }]), ['a'], NOW), new Date(NOW.getTime() + STALE_SENT_AFTER_MS + 1));
+    expect([...blockedIds(log, 'srv')]).toEqual(['b']);
   });
 });
 

@@ -377,3 +377,38 @@ def test_blocked_command_applies_when_resent_alone(
     _post(client, bad, dependent)
     [result] = _post(client, dependent)
     assert result["status"] == "applied"
+
+
+# --- expectedServerId -------------------------------------------------------
+
+
+def test_server_mismatch_rejects_whole_batch_before_any_write(
+    client: TestClient, track_id: int
+) -> None:
+    from web.backend.server_identity import get_server_id
+
+    own_id = get_server_id()
+    body = {
+        "expectedServerId": "some-other-server",
+        "commands": [_cmd("mm-1", _play(track_id)), _cmd("mm-2", _play(track_id))],
+    }
+    response = client.post("/api/offline/commands", json=body)
+    assert response.status_code == 409, response.text
+    assert response.json()["error"] == "server_mismatch"
+    assert response.json()["serverId"] == own_id
+    assert response.json()["detail"] == f"server_mismatch: {own_id}"
+    assert _history_rows() == []
+    assert _receipt("mm-1") is None and _receipt("mm-2") is None
+
+
+def test_matching_expected_server_id_applies(client: TestClient, track_id: int) -> None:
+    from web.backend.server_identity import get_server_id
+
+    body = {
+        "expectedServerId": get_server_id(),
+        "commands": [_cmd("ok-1", _play(track_id))],
+    }
+    response = client.post("/api/offline/commands", json=body)
+    assert response.status_code == 200, response.text
+    assert [r["status"] for r in response.json()["results"]] == ["applied"]
+    assert len(_history_rows()) == 1

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { backoffDelayMs, createDrainer, type DrainerDeps, type OutboxStorage } from './drainer';
-import { EMPTY_LOG, type CommandResult, type OutboxCommand, type OutboxLog } from './outboxTypes';
+import { backoffDelayMs, createDrainer, type DrainerDeps, type DrainTarget, type OutboxStorage } from './drainer';
+import { serverMismatchError } from './send';
+import { EMPTY_LOG, STALE_SENT_AFTER_MS, type CommandResult, type OutboxCommand, type OutboxLog } from './outboxTypes';
 
 interface MemoryStorage extends OutboxStorage {
   readonly current: () => OutboxLog;
@@ -27,16 +28,17 @@ interface Harness {
   readonly server: { id: string | null };
 }
 
-const harness = (overrides: Partial<DrainerDeps> = {}): Harness => {
+type HarnessOverrides = Partial<DrainerDeps> & { readonly send?: DrainTarget['send'] };
+
+const harness = ({ send = applyAll, ...overrides }: HarnessOverrides = {}): Harness => {
   const storage = memoryStorage();
   const clock = { ms: Date.parse('2026-11-30T12:00:00Z') };
   const server: { id: string | null } = { id: 'srv' };
   let n = 0;
   const deps: DrainerDeps = {
     storage,
-    send: applyAll,
     now: () => new Date(clock.ms),
-    getServerId: () => server.id,
+    getTarget: () => (server.id === null ? null : { serverId: server.id, send }),
     getKnownServerId: () => 'srv',
     newId: () => `id-${++n}`,
     backoffBaseMs: 1000,
@@ -85,7 +87,7 @@ describe('createDrainer', () => {
   it('resends the same id after a lost response', async () => {
     const seen: string[][] = [];
     const send = vi
-      .fn<DrainerDeps['send']>()
+      .fn<DrainTarget['send']>()
       .mockImplementationOnce(async (cmds) => {
         seen.push(cmds.map((c) => c.id));
         throw new Error('socket hang up');
@@ -133,7 +135,7 @@ describe('createDrainer', () => {
     ]);
   });
 
-  it('retry after a conflict unblocks dependents', async () => {
+  it('reissue after a conflict sends a new id and unblocks dependents', async () => {
     let conflictOnce = true;
     const send = async (cmds: readonly OutboxCommand[]): Promise<CommandResult[]> =>
       fakeServer(cmds, (c) => (conflictOnce && c.id === 'id-1' ? 'conflict' : 'applied'));
@@ -142,7 +144,11 @@ describe('createDrainer', () => {
     await drainer.enqueue(assign('x'));
     await drainer.drain();
     conflictOnce = false;
-    await drainer.retry('id-1');
+    expect(await drainer.reissue('id-1')).toBe(true);
+    expect((await drainer.getLog()).entries.map((e) => [e.id, e.seq, e.state])).toEqual([
+      ['id-3', 1, 'pending'],
+      ['id-2', 2, 'pending'],
+    ]);
     expect(await drainer.drain()).toEqual({ status: 'drained', sent: 2 });
     expect((await drainer.getLog()).entries).toEqual([]);
   });
@@ -254,9 +260,111 @@ describe('createDrainer', () => {
     await drainer.enqueue(assign('b'));
     await drainer.drain();
     await drainer.enqueue(assign('c'));
-    expect(await drainer.discard('id-1')).toBe(false);
-    expect(await drainer.discard('id-3')).toBe(true);
+    expect(await drainer.discard('id-1')).toEqual({ removed: false, reason: expect.stringMatching(/may already be applied/) });
+    expect(await drainer.discard('id-3')).toEqual({ removed: true });
     expect(h.storage.current().entries.map((e) => e.id)).toEqual(['id-1', 'id-2']);
+  });
+});
+
+describe('server identity pinning', () => {
+  it('pins the target once per run, even if the configured server changes mid-drain', async () => {
+    const seen: string[] = [];
+    const h = harness();
+    const targets: string[] = [];
+    let current = 'srv';
+    const deps: DrainerDeps = {
+      ...h.deps,
+      batchSize: 1,
+      getTarget: () => {
+        targets.push(current);
+        const pinned = current;
+        return {
+          serverId: pinned,
+          send: async (cmds) => {
+            seen.push(pinned);
+            current = 'other'; // URL switched while the run is going
+            return applyAll(cmds);
+          },
+        };
+      },
+    };
+    const drainer = createDrainer(deps);
+    await drainer.enqueue(assign('a'));
+    await drainer.enqueue(assign('b'));
+    expect(await drainer.drain()).toEqual({ status: 'drained', sent: 2 });
+    expect(targets).toEqual(['srv']);
+    expect(seen).toEqual(['srv', 'srv']);
+  });
+
+  it('server mismatch: restores the batch untouched, reports, backs off', async () => {
+    const send = vi.fn(async (): Promise<CommandResult[]> => {
+      throw serverMismatchError('srv', 'pi-b');
+    });
+    const h = harness({ send });
+    const drainer = createDrainer(h.deps);
+    await drainer.enqueue(assign('a'));
+    const result = await drainer.drain();
+    expect(result).toMatchObject({ status: 'server_mismatch', expectedServerId: 'srv', serverId: 'pi-b', sent: 0 });
+    const [entry] = h.storage.current().entries;
+    expect(entry).toMatchObject({ id: 'id-1', state: 'pending', attempts: 0 });
+    expect(entry?.firstSentAt).toBeUndefined();
+    expect(entry?.lastError).toMatch(/expected server srv, reached pi-b/);
+    expect(await drainer.drain()).toMatchObject({ status: 'backoff', sent: 0 });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('enqueue options', () => {
+  it('stamps a caller-supplied serverId and id', async () => {
+    const drainer = createDrainer(harness({ getKnownServerId: () => null }).deps);
+    const entry = await drainer.enqueue(assign('a'), { serverId: 'snap-srv', id: 'play-1' });
+    expect(entry).toMatchObject({ id: 'play-1', serverId: 'snap-srv', seq: 1 });
+  });
+
+  it('a repeated append of the same id is a no-op returning the first entry', async () => {
+    const h = harness();
+    const drainer = createDrainer(h.deps);
+    const first = await drainer.enqueue(assign('a'), { id: 'play-1' });
+    const again = await drainer.enqueue(assign('changed'), { id: 'play-1' });
+    expect(again).toEqual(first);
+    expect(h.storage.current()).toMatchObject({ nextSeq: 2, entries: [first] });
+  });
+});
+
+describe('getLog', () => {
+  it('is read-only: never saves', async () => {
+    const storage = memoryStorage();
+    const save = vi.spyOn(storage, 'save');
+    const drainer = createDrainer({ ...harness().deps, storage });
+    await drainer.getLog();
+    await drainer.getLog();
+    expect(save).not.toHaveBeenCalled();
+  });
+});
+
+describe('receipt horizon', () => {
+  it('a sent entry first sent past the horizon turns stale instead of being resent', async () => {
+    let fail = true;
+    const send = vi.fn(async (cmds: readonly OutboxCommand[]): Promise<CommandResult[]> => {
+      if (fail) throw new Error('down');
+      return applyAll(cmds);
+    });
+    const h = harness({ send });
+    const drainer = createDrainer(h.deps);
+    await drainer.enqueue(assign('a'));
+    await drainer.drain();
+    const firstSentAt = h.storage.current().entries[0]?.firstSentAt;
+    h.clock.ms += 10 * 24 * 3600_000;
+    await drainer.drain({ force: true }); // a later attempt must not reset the clock
+    expect(h.storage.current().entries[0]?.firstSentAt).toBe(firstSentAt);
+    fail = false;
+    h.clock.ms = Date.parse(firstSentAt ?? '') + STALE_SENT_AFTER_MS + 1;
+    expect(await drainer.drain({ force: true })).toEqual({ status: 'drained', sent: 0 });
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(h.storage.current().entries[0]).toMatchObject({ state: 'stale' });
+    expect(await drainer.reissue('id-1')).toBe(true);
+    expect(await drainer.drain({ force: true })).toEqual({ status: 'drained', sent: 1 });
+    expect(send.mock.calls[2]?.[0].map((c) => c.id)).toEqual(['id-2']);
   });
 });
 

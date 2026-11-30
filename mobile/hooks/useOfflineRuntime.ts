@@ -106,11 +106,16 @@ export function useOfflineRuntime(serverUrl: string | null, wsStatus: WsStatus):
     const unsubToggle = useConnectivityStore.subscribe((next, prev) => {
       if (prev.manualOffline && !next.manualOffline) loop.kick();
     });
+    // The pi said it isn't the server the outbox drained for: re-probe so the
+    // connectivity store learns the new identity (and quarantines old entries).
+    const unsubMismatch = useOutboxStore.subscribe((next, prev) => {
+      if (next.lastDrain !== prev.lastDrain && next.lastDrain?.status === 'server_mismatch') loop.kick();
+    });
     const sub = AppState.addEventListener('change', (state) => {
       if (state !== 'active') return;
       loop.kick();
       void outboxService.drain();
     });
-    return () => { loop.stop(); unsubToggle(); sub.remove(); };
+    return () => { loop.stop(); unsubToggle(); unsubMismatch(); sub.remove(); };
   }, [serverUrl]);
 }
