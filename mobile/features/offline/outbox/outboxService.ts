@@ -6,8 +6,8 @@
 import { create } from 'zustand';
 import type { StoreApi, UseBoundStore } from 'zustand';
 import type { Drainer, DrainResult } from './drainer';
-import { quarantined } from './outbox';
-import { EMPTY_LOG, type OutboxEntry, type OutboxLog } from './outboxTypes';
+import { blockedIds, quarantined, type DiscardResult } from './outbox';
+import { EMPTY_LOG, type EnqueueOptions, type OutboxEntry, type OutboxLog } from './outboxTypes';
 
 export interface OutboxUiState {
   readonly log: OutboxLog;
@@ -15,20 +15,53 @@ export interface OutboxUiState {
   readonly lastDrain: DrainResult | null;
 }
 
-export type SyncIssueKind = 'conflict' | 'failed' | 'quarantined';
+export type SyncIssueKind = 'conflict' | 'failed' | 'stale' | 'quarantined' | 'unsupported' | 'blocked';
 
 export interface SyncIssue {
   readonly entry: OutboxEntry;
   readonly kind: SyncIssueKind;
 }
 
-/** Entries the user must look at: conflicts, failures, and entries for another server. */
+/** What the user can do about each kind (Sync issues buttons). */
+export const ISSUE_ACTIONS: Record<SyncIssueKind, readonly ('reissue' | 'retry' | 'discard')[]> = {
+  conflict: ['reissue', 'discard'],
+  failed: ['reissue', 'discard'],
+  stale: ['reissue', 'discard'],
+  quarantined: ['discard'],
+  unsupported: ['retry', 'discard'],
+  blocked: ['retry', 'discard'],
+};
+
+const OWN_STATE_KIND: Partial<Record<OutboxEntry['state'], SyncIssueKind>> = {
+  conflict: 'conflict',
+  failed: 'failed',
+  stale: 'stale',
+};
+
+/** Kind of an entry for this server, or null when it drains on its own. */
+const ownKind = (e: OutboxEntry, waiting: ReadonlySet<string>): SyncIssueKind | null => {
+  const byState = OWN_STATE_KIND[e.state];
+  if (byState) return byState;
+  if (e.state !== 'pending') return null;
+  if (e.holdReason) return e.holdReason;
+  return waiting.has(e.id) ? 'blocked' : null;
+};
+
+/**
+ * Entries the user should see: conflicts, failures, stale sends, entries for
+ * another server, and pending ones held back (unsupported kind, blocked behind
+ * an earlier failure on the same item).
+ */
 export const syncIssues = (log: OutboxLog, knownServerId: string | null): SyncIssue[] => {
   const foreign = knownServerId === null ? [] : quarantined(log, knownServerId);
   const foreignIds = new Set(foreign.map((e) => e.id));
+  const waiting = knownServerId === null ? new Set<string>() : blockedIds(log, knownServerId);
   const own = log.entries
-    .filter((e) => !foreignIds.has(e.id) && (e.state === 'conflict' || e.state === 'failed'))
-    .map((e): SyncIssue => ({ entry: e, kind: e.state === 'conflict' ? 'conflict' : 'failed' }));
+    .filter((e) => !foreignIds.has(e.id))
+    .flatMap((e): SyncIssue[] => {
+      const kind = ownKind(e, waiting);
+      return kind ? [{ entry: e, kind }] : [];
+    });
   return [...own, ...foreign.map((e): SyncIssue => ({ entry: e, kind: 'quarantined' }))].sort((a, b) => a.entry.seq - b.entry.seq);
 };
 
@@ -37,9 +70,15 @@ export const pendingCount = (log: OutboxLog): number => log.entries.filter((e) =
 
 export interface OutboxService {
   readonly store: UseBoundStore<StoreApi<OutboxUiState>>;
-  readonly enqueue: (kind: string, payload: unknown, entityKeys: readonly string[]) => Promise<OutboxEntry>;
+  readonly enqueue: (kind: string, payload: unknown, entityKeys: readonly string[], opts?: EnqueueOptions) => Promise<OutboxEntry>;
   readonly drain: (force?: boolean) => Promise<DrainResult>;
-  readonly retry: (id: string) => Promise<void>;
+  /** Same-id resend now (pending/sent entries): a forced drain. */
+  readonly retry: () => Promise<DrainResult | null>;
+  /** conflict/failed/stale -> new command id, same payload; then drains. */
+  readonly reissue: (id: string) => Promise<boolean>;
+  /** Drop an entry; refusals carry a reason for the UI. Drains after a removal. */
+  readonly discardIssue: (id: string) => Promise<DiscardResult>;
+  /** `discardIssue` as a boolean, for undo flows. */
   readonly discard: (id: string) => Promise<boolean>;
   readonly reload: () => Promise<void>;
 }
@@ -80,9 +119,9 @@ const runDrain = async (ctx: Ctx, force: boolean): Promise<DrainResult> => {
   return result;
 };
 
-/** One pending timer at most: a backoff result schedules the next drain at retryAt. */
+/** One pending timer at most: a backoff (or server mismatch) result schedules the next drain at retryAt. */
 const armRetry = (ctx: Ctx, result: DrainResult): void => {
-  if (result.status !== 'backoff' || ctx.timer.armed) return;
+  if ((result.status !== 'backoff' && result.status !== 'server_mismatch') || ctx.timer.armed) return;
   ctx.timer.armed = true;
   ctx.deps.setTimer(() => {
     ctx.timer.armed = false;
@@ -90,23 +129,35 @@ const armRetry = (ctx: Ctx, result: DrainResult): void => {
   }, Math.max(0, result.retryAt.getTime() - ctx.deps.now()));
 };
 
-const enqueue = async (ctx: Ctx, kind: string, payload: unknown, entityKeys: readonly string[]): Promise<OutboxEntry> => {
-  const entry = await ctx.deps.drainer.enqueue({ kind, payload, entityKeys });
+const enqueue = async (ctx: Ctx, kind: string, payload: unknown, entityKeys: readonly string[], opts?: EnqueueOptions): Promise<OutboxEntry> => {
+  const entry = await ctx.deps.drainer.enqueue({ kind, payload, entityKeys }, opts);
   await reload(ctx);
   if (ctx.deps.isReachable()) void runDrain(ctx, false);
   return entry;
 };
 
-const retry = async (ctx: Ctx, id: string): Promise<void> => {
-  await ctx.deps.drainer.retry(id);
+/** After a Sync issues action: refresh the list, then drain right away (ignoring backoff). */
+const kick = async (ctx: Ctx): Promise<DrainResult | null> => {
+  await reload(ctx);
+  return ctx.deps.isReachable() ? runDrain(ctx, true) : null;
+};
+
+/** The store reflects the change when this resolves; the drain runs on in the background. */
+const afterAction = async (ctx: Ctx): Promise<void> => {
   await reload(ctx);
   if (ctx.deps.isReachable()) void runDrain(ctx, true);
 };
 
-const discard = async (ctx: Ctx, id: string): Promise<boolean> => {
-  const removed = await ctx.deps.drainer.discard(id);
-  await reload(ctx);
-  return removed;
+const reissue = async (ctx: Ctx, id: string): Promise<boolean> => {
+  const reissued = await ctx.deps.drainer.reissue(id);
+  await afterAction(ctx);
+  return reissued;
+};
+
+const discardIssue = async (ctx: Ctx, id: string): Promise<DiscardResult> => {
+  const result = await ctx.deps.drainer.discard(id);
+  await afterAction(ctx);
+  return result;
 };
 
 export const createOutboxService = (deps: OutboxServiceDeps): OutboxService => {
@@ -114,10 +165,12 @@ export const createOutboxService = (deps: OutboxServiceDeps): OutboxService => {
   const ctx: Ctx = { deps, store, timer: { armed: false } };
   return {
     store,
-    enqueue: (kind, payload, entityKeys) => enqueue(ctx, kind, payload, entityKeys),
+    enqueue: (kind, payload, entityKeys, opts) => enqueue(ctx, kind, payload, entityKeys, opts),
     drain: (force = false) => runDrain(ctx, force),
-    retry: (id) => retry(ctx, id),
-    discard: (id) => discard(ctx, id),
+    retry: () => kick(ctx),
+    reissue: (id) => reissue(ctx, id),
+    discardIssue: (id) => discardIssue(ctx, id),
+    discard: async (id) => (await discardIssue(ctx, id)).removed,
     reload: () => reload(ctx),
   };
 };

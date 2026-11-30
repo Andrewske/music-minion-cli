@@ -25,6 +25,10 @@ from web.backend.offline.command_types import (
     SideEffect,
 )
 
+# Receipts make a resent command id a no-op. Pruned after this many days; the
+# phone stops blind resends earlier (mobile outboxTypes.ts STALE_SENT_AFTER_DAYS
+# = 80: a `sent` entry older than that needs an explicit reissue/discard).
+# Keep the phone's horizon below this one.
 RECEIPT_RETENTION_DAYS = 90
 
 

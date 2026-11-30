@@ -1,5 +1,6 @@
 import {
   DEFAULT_SCHEMA_VERSION,
+  STALE_SENT_AFTER_MS,
   type AppendContext,
   type CommandResult,
   type CommandResultStatus,
@@ -12,11 +13,13 @@ import {
 
 /** Pure reducers over the outbox log. Every function returns a new log. */
 
+/** Appends a pending entry. An id already in the log is a no-op (idempotent append). */
 export const appendEntry = (
   log: OutboxLog,
   input: OutboxCommandInput,
   ctx: AppendContext,
 ): OutboxLog => {
+  if (log.entries.some((e) => e.id === ctx.id)) return log;
   const entry: OutboxEntry = {
     id: ctx.id,
     seq: log.nextSeq,
@@ -36,7 +39,7 @@ export const appendEntry = (
 const bySeq = (a: OutboxEntry, b: OutboxEntry): number => a.seq - b.seq;
 
 const isBlocking = (state: OutboxEntryState): boolean =>
-  state === 'conflict' || state === 'failed';
+  state === 'conflict' || state === 'failed' || state === 'stale';
 
 const isDeliverable = (state: OutboxEntryState): boolean =>
   state === 'pending' || state === 'sent';
@@ -89,9 +92,35 @@ const mapEntries = (
   entries: log.entries.map((e) => (ids.has(e.id) ? update(e) : e)),
 });
 
-export const markSent = (log: OutboxLog, ids: readonly string[]): OutboxLog =>
-  mapEntries(log, new Set(ids), (e) => ({ ...e, state: 'sent', attempts: e.attempts + 1 }));
+/** Claimed for a send: `sent`, one more attempt; `at` stamps `firstSentAt` once. */
+export const markSent = (log: OutboxLog, ids: readonly string[], at?: Date): OutboxLog =>
+  mapEntries(log, new Set(ids), (e) => ({
+    ...e,
+    state: 'sent',
+    attempts: e.attempts + 1,
+    ...(at && !e.firstSentAt ? { firstSentAt: at.toISOString() } : {}),
+  }));
 
+/**
+ * Undo a claim the server provably never acted on (it refused the whole batch
+ * before any write, e.g. a server mismatch): each entry gets its pre-claim
+ * state back, plus `error`.
+ */
+export const restoreClaimed = (log: OutboxLog, claimed: readonly OutboxEntry[], error: string): OutboxLog => {
+  const before = new Map(claimed.map((e) => [e.id, e] as const));
+  return mapEntries(log, new Set(before.keys()), (e) => ({ ...(before.get(e.id) ?? e), lastError: error }));
+};
+
+const firstSentMs = (e: OutboxEntry): number => Date.parse(e.firstSentAt ?? e.createdAt);
+
+/** `sent` entries first sent longer ago than the receipt horizon become `stale`. */
+export const markStale = (log: OutboxLog, now: Date, horizonMs: number = STALE_SENT_AFTER_MS): OutboxLog => {
+  const cutoff = now.getTime() - horizonMs;
+  const ids = log.entries.filter((e) => e.state === 'sent' && firstSentMs(e) < cutoff).map((e) => e.id);
+  if (ids.length === 0) return log;
+  const error = 'unconfirmed for too long: the server may have forgotten it, so resending could apply it twice';
+  return mapEntries(log, new Set(ids), (e) => ({ ...e, state: 'stale', lastError: error }));
+};
 const STATE_FOR_STATUS: Record<CommandResultStatus, OutboxEntryState> = {
   applied: 'done',
   duplicate: 'done',
@@ -112,11 +141,14 @@ const DEFAULT_ERROR: Record<CommandResultStatus, string | undefined> = {
   blocked: 'waiting on an earlier failed command for the same item',
 };
 
+const holdFor = (status: CommandResultStatus): Pick<OutboxEntry, 'holdReason'> =>
+  status === 'unsupported' || status === 'blocked' ? { holdReason: status } : {};
+
 const withResult = (entry: OutboxEntry, result: CommandResult): OutboxEntry => {
   const state = STATE_FOR_STATUS[result.status];
-  const { lastError: _drop, ...rest } = entry;
+  const { lastError: _drop, holdReason: _hold, ...rest } = entry;
   const error = result.error ?? DEFAULT_ERROR[result.status];
-  return state === 'done' ? { ...rest, state } : { ...rest, state, lastError: error };
+  return state === 'done' ? { ...rest, state } : { ...rest, state, lastError: error, ...holdFor(result.status) };
 };
 
 /** Apply server outcomes. Entries without a result keep their state (still `sent`). */
@@ -141,18 +173,44 @@ export const compact = (log: OutboxLog): OutboxLog => ({
   entries: log.entries.filter((e) => e.state !== 'done'),
 });
 
-/** Sync issues "retry": a conflict/failed entry goes back to pending. */
-export const retryEntry = (log: OutboxLog, id: string): OutboxLog =>
-  mapEntries(log, new Set([id]), (e) => (isBlocking(e.state) ? { ...e, state: 'pending' } : e));
+const REISSUABLE: ReadonlySet<OutboxEntryState> = new Set(['conflict', 'failed', 'stale']);
 
 /**
- * Sync issues "discard", or undo of a command that has not left the phone.
- * Only pending/conflict/failed entries can go: a `sent` one may already be applied.
+ * Sync issues "Reissue": after the user fixed the cause, send the same payload
+ * under a new command id (the old id's receipt would only replay the failure).
+ * The entry keeps its seq, so ordering against later entries is unchanged.
  */
-export const discardEntry = (log: OutboxLog, id: string): { log: OutboxLog; removed: boolean } => {
+export const reissueEntry = (log: OutboxLog, id: string, newId: string): { log: OutboxLog; reissued: boolean } => {
   const target = log.entries.find((e) => e.id === id);
-  if (!target || target.state === 'sent' || target.state === 'done') return { log, removed: false };
-  return { log: { ...log, entries: log.entries.filter((e) => e.id !== id) }, removed: true };
+  if (!target || !REISSUABLE.has(target.state)) return { log, reissued: false };
+  const { lastError: _e, firstSentAt: _f, holdReason: _h, ...rest } = target;
+  const fresh: OutboxEntry = { ...rest, id: newId, state: 'pending', attempts: 0 };
+  return { log: { ...log, entries: log.entries.map((e) => (e.id === id ? fresh : e)) }, reissued: true };
+};
+
+export type DiscardResult = { readonly removed: true } | { readonly removed: false; readonly reason: string };
+
+const discardRefusal = (target: OutboxEntry | undefined, knownServerId: string | null): string | null => {
+  if (!target) return 'no such pending change';
+  if (target.state === 'done') return 'already applied on the server';
+  const foreign = knownServerId !== null && target.serverId !== knownServerId;
+  if (target.state === 'sent' && !foreign) return 'it may already be applied; wait for the server to answer';
+  return null;
+};
+
+/**
+ * Sync issues "Discard", or undo of a command that has not left the phone.
+ * A `sent` entry may already be applied, so it stays, unless it belongs to
+ * another server (quarantined): it can never be sent to this one.
+ */
+export const discardEntry = (
+  log: OutboxLog,
+  id: string,
+  knownServerId: string | null,
+): { log: OutboxLog; result: DiscardResult } => {
+  const reason = discardRefusal(log.entries.find((e) => e.id === id), knownServerId);
+  if (reason !== null) return { log, result: { removed: false, reason } };
+  return { log: { ...log, entries: log.entries.filter((e) => e.id !== id) }, result: { removed: true } };
 };
 
 export const toCommand = (entry: OutboxEntry): OutboxCommand => ({
@@ -166,6 +224,9 @@ export const toCommand = (entry: OutboxEntry): OutboxCommand => ({
   schemaVersion: entry.schemaVersion,
 });
 
-/** Entries the projection should still apply on top of the server snapshot. */
+/**
+ * Entries the projection should still apply on top of the server snapshot.
+ * `stale` counts: like `sent`, it may or may not have applied.
+ */
 export const unsettled = (log: OutboxLog, serverId: string): OutboxEntry[] =>
-  log.entries.filter((e) => e.serverId === serverId && isDeliverable(e.state)).sort(bySeq);
+  log.entries.filter((e) => e.serverId === serverId && (isDeliverable(e.state) || e.state === 'stale')).sort(bySeq);

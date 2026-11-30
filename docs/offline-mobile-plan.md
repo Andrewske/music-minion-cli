@@ -249,6 +249,8 @@ Done when: airplane mode for an hour, cold-launch the app, play `2026` shuffled 
 
 Status contract (as built in PR #136): per-command `applied | duplicate | conflict | invalid | mismatch | unsupported` inside an HTTP 200; `mismatch` = same id, different payload; `unsupported` = unknown kind, no receipt stored, client keeps it pending and retries after a server upgrade; an unexpected server error returns HTTP 500 with no receipt, so the client resends the same id.
 
+Outbox durability follow-up (PR fix/offline-outbox-durability): the batch carries `expectedServerId`; a pi that isn't that server answers HTTP 409 `{error: 'server_mismatch', serverId}` before any write, and the client restores the batch and re-probes (each drain run pins one validated client + identity). Conflict/invalid entries are fixed by **Reissue** (new id, same payload, same seq); same-id resend is only for ambiguous `sent`. A `sent` entry first sent more than 80 days ago (`STALE_SENT_AFTER_DAYS`, below the pi's 90-day `RECEIPT_RETENTION_DAYS`) becomes `stale` and needs Reissue or Discard. Outbox and player-checkpoint files are numbered generations (`<stem>.gen-<n>.json`, sealed with a length footer); reads never write.
+
 Tests: pytest for receipts (duplicate id -> one row, same id different payload -> mismatch, concurrent duplicates serialize), explicit timestamps preserved. Vitest for the drainer (lost response -> same id resent, conflict blocks dependents only, server mismatch quarantines). Kill-and-restart test for the outbox file.
 
 ### Phase 4: offline curation (2 to 3 sessions) -> PRs 5a, 5b

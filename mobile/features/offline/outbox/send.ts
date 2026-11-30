@@ -1,7 +1,10 @@
 /**
- * `send` for the drainer: POST /api/offline/commands through the shared API
- * client. Any thrown error (network, non-2xx, bad body) leaves the batch
- * `sent`, and the drainer resends the same ids later.
+ * `send` for the drainer: POST /api/offline/commands through one pinned API
+ * client, with the server identity the batch was written against
+ * (`expectedServerId`). The pi checks it before any write and answers 409
+ * `server_mismatch` for the whole batch; that becomes a `ServerMismatchError`.
+ * Any other thrown error (network, non-2xx, bad body) leaves the batch `sent`,
+ * and the drainer resends the same ids later.
  */
 import type { ApiClient } from '@music-minion/shared';
 import type { CommandResult, CommandResultStatus, OutboxCommand } from './outboxTypes';
@@ -45,9 +48,43 @@ export const parseCommandResponse = (body: unknown): CommandResult[] => {
   return body.results.map(toResult);
 };
 
+export const SERVER_MISMATCH = 'server_mismatch';
+
+/** The reached server is not the one the batch was written for; nothing was applied. */
+export interface ServerMismatchError extends Error {
+  readonly code: typeof SERVER_MISMATCH;
+  readonly expectedServerId: string;
+  readonly actualServerId: string | null;
+}
+
+export const serverMismatchError = (expectedServerId: string, actualServerId: string | null): ServerMismatchError =>
+  Object.assign(
+    new Error(`${COMMANDS_ENDPOINT}: expected server ${expectedServerId}, reached ${actualServerId ?? 'an unidentified server'}`),
+    { code: SERVER_MISMATCH, expectedServerId, actualServerId } as const,
+  );
+
+export const isServerMismatchError = (err: unknown): err is ServerMismatchError =>
+  err instanceof Error && (err as Partial<ServerMismatchError>).code === SERVER_MISMATCH;
+
+/**
+ * The shared client surfaces only `detail` of an error body, so the pi sends
+ * `detail: "server_mismatch: <serverId>"` beside `{error, serverId}`.
+ */
+export const mismatchServerId = (err: unknown): string | null | undefined => {
+  if (!isRecord(err) || err.status !== 409 || typeof err.message !== 'string') return undefined;
+  if (!err.message.startsWith(SERVER_MISMATCH)) return undefined;
+  const id = err.message.slice(SERVER_MISMATCH.length).replace(/^:\s*/, '').trim();
+  return id.length > 0 ? id : null;
+};
+
+/** A `send` bound to one client and one expected server identity (pinned per drain run). */
 export const createSend =
-  (getClient: () => ApiClient) =>
+  (client: ApiClient, expectedServerId: string) =>
   async (commands: readonly OutboxCommand[]): Promise<readonly CommandResult[]> => {
-    const body = await getClient().post<unknown>(COMMANDS_ENDPOINT, { commands: commands.map(toWireCommand) });
-    return parseCommandResponse(body);
+    const body = { expectedServerId, commands: commands.map(toWireCommand) };
+    const response = await client.post<unknown>(COMMANDS_ENDPOINT, body).catch((err: unknown) => {
+      const actual = mismatchServerId(err);
+      throw actual === undefined ? err : serverMismatchError(expectedServerId, actual);
+    });
+    return parseCommandResponse(response);
   };

@@ -4,32 +4,47 @@ import {
   compact,
   discardEntry,
   markSent,
+  markStale,
   nextBatch,
   noteSendError,
-  retryEntry,
+  reissueEntry,
+  restoreClaimed,
   toCommand,
+  type DiscardResult,
 } from './outbox';
 import type {
   CommandResult,
+  EnqueueOptions,
   OutboxCommand,
   OutboxCommandInput,
   OutboxEntry,
   OutboxLog,
 } from './outboxTypes';
+import { isServerMismatchError, type ServerMismatchError } from './send';
 
-/** Persists the whole log. A file-backed adapter (JSON lines + fsync) comes later. */
+/** Persists the whole log (see fileStorage.ts). */
 export interface OutboxStorage {
   readonly load: () => Promise<OutboxLog>;
   readonly save: (log: OutboxLog) => Promise<void>;
 }
 
+/**
+ * The server one drain run talks to, pinned at run start: its validated
+ * identity and a `send` bound to the API client that validated it, carrying
+ * that identity as `expectedServerId`. A URL change mid-run can't redirect
+ * the run's commands: the pi rejects a batch meant for another server.
+ */
+export interface DrainTarget {
+  readonly serverId: string;
+  /** POST /api/offline/commands. Rejects on network error, non-2xx, or `ServerMismatchError`. */
+  readonly send: (commands: readonly OutboxCommand[]) => Promise<readonly CommandResult[]>;
+}
+
 export interface DrainerDeps {
   readonly storage: OutboxStorage;
-  /** POST /api/offline/commands. Rejects on network error or non-2xx. */
-  readonly send: (commands: readonly OutboxCommand[]) => Promise<readonly CommandResult[]>;
   readonly now: () => Date;
-  /** Identity of the server reachable right now (validated `/health`), or null. Gates draining. */
-  readonly getServerId: () => string | null;
+  /** The reachable server (validated `/health`), or null when offline. Read once per run. */
+  readonly getTarget: () => DrainTarget | null;
   /** Identity new entries are written against: the server the prepared snapshots came from. */
   readonly getKnownServerId: () => string | null;
   readonly newId: () => string;
@@ -42,14 +57,25 @@ export interface DrainerDeps {
 export type DrainResult =
   | { readonly status: 'drained'; readonly sent: number }
   | { readonly status: 'offline' }
+  /** The pi refused the batch: it is not `expectedServerId`. Re-probe; nothing was applied. */
+  | {
+      readonly status: 'server_mismatch';
+      readonly expectedServerId: string;
+      readonly serverId: string | null;
+      readonly retryAt: Date;
+      readonly sent: number;
+    }
   | { readonly status: 'backoff'; readonly retryAt: Date; readonly sent: number; readonly error?: string };
 
 export interface Drainer {
-  readonly enqueue: (input: OutboxCommandInput) => Promise<OutboxEntry>;
+  /** Appends; with `opts.id` already in the log, returns that entry unchanged. */
+  readonly enqueue: (input: OutboxCommandInput, opts?: EnqueueOptions) => Promise<OutboxEntry>;
   /** Single-flight: concurrent calls share one run. `force` ignores the backoff window. */
   readonly drain: (opts?: { readonly force?: boolean }) => Promise<DrainResult>;
-  readonly retry: (id: string) => Promise<void>;
-  readonly discard: (id: string) => Promise<boolean>;
+  /** conflict/failed/stale entry -> pending under a new id. False when not reissuable. */
+  readonly reissue: (id: string) => Promise<boolean>;
+  readonly discard: (id: string) => Promise<DiscardResult>;
+  /** Read-only: never rewrites the file. */
   readonly getLog: () => Promise<OutboxLog>;
 }
 
@@ -76,29 +102,42 @@ const errorText = (error: unknown): string => (error instanceof Error ? error.me
 
 type LogLock = <T>(fn: (log: OutboxLog) => { log: OutboxLog; value: T }) => Promise<T>;
 
+interface LogAccess {
+  /** load -> transform -> save; skips the save when the transform returns the same log. */
+  readonly withLog: LogLock;
+  /** load only, queued behind pending writes. */
+  readonly readLog: () => Promise<OutboxLog>;
+}
+
 /** Serializes load -> transform -> save so enqueue never races a drain step. */
-const createLogLock = (storage: OutboxStorage): LogLock => {
+const createLogLock = (storage: OutboxStorage): LogAccess => {
   let tail: Promise<unknown> = Promise.resolve();
-  return <T>(fn: (log: OutboxLog) => { log: OutboxLog; value: T }): Promise<T> => {
-    const run = tail.then(async () => {
-      const next = fn(await storage.load());
-      await storage.save(next.log);
-      return next.value;
-    });
+  const queue = <T>(step: () => Promise<T>): Promise<T> => {
+    const run = tail.then(step);
     tail = run.catch(() => undefined);
     return run;
   };
+  const withLog: LogLock = (fn) =>
+    queue(async () => {
+      const current = await storage.load();
+      const next = fn(current);
+      if (next.log !== current) await storage.save(next.log);
+      return next.value;
+    });
+  return { withLog, readLog: () => queue(() => storage.load()) };
 };
 
 type BatchOutcome =
   | { readonly kind: 'empty' }
   | { readonly kind: 'progress'; readonly sent: number }
-  | { readonly kind: 'error'; readonly sent: number; readonly error: string };
+  | { readonly kind: 'error'; readonly sent: number; readonly error: string }
+  | { readonly kind: 'mismatch'; readonly error: ServerMismatchError };
 
 /** Everything a drain step needs. `cell` is the drainer's only mutable state. */
 interface Runtime {
   readonly deps: DrainerDeps;
   readonly withLog: LogLock;
+  readonly readLog: () => Promise<OutboxLog>;
   readonly batchSize: number;
   readonly timeoutMs: number;
   readonly baseMs: number;
@@ -106,10 +145,14 @@ interface Runtime {
   readonly cell: { backoff: BackoffState; inFlight: Promise<DrainResult> | null };
 }
 
+/** Ages out stale `sent` entries, then claims the next batch (returned as it was before the claim). */
 const claimBatch = (rt: Runtime, serverId: string): Promise<OutboxEntry[]> =>
   rt.withLog((log) => {
-    const batch = nextBatch(log, serverId, rt.batchSize);
-    return { log: markSent(log, batch.map((e) => e.id)), value: batch };
+    const now = rt.deps.now();
+    const aged = markStale(log, now);
+    const batch = nextBatch(aged, serverId, rt.batchSize);
+    if (batch.length === 0) return { log: aged, value: batch };
+    return { log: markSent(aged, batch.map((e) => e.id), now), value: batch };
   });
 
 /** Results that leave the entry pending: resending now would just loop. */
@@ -128,32 +171,50 @@ const recordError = async (rt: Runtime, ids: readonly string[], error: string): 
   return { kind: 'error', sent: 0, error };
 };
 
-const sendBatch = async (rt: Runtime, serverId: string): Promise<BatchOutcome> => {
-  const batch = await claimBatch(rt, serverId);
+/** The pi wrote nothing: put the batch back as it was and report the mismatch. */
+const recordMismatch = async (rt: Runtime, batch: readonly OutboxEntry[], error: ServerMismatchError): Promise<BatchOutcome> => {
+  await rt.withLog((log) => ({ log: restoreClaimed(log, batch, error.message), value: undefined }));
+  return { kind: 'mismatch', error };
+};
+
+const sendBatch = async (rt: Runtime, target: DrainTarget): Promise<BatchOutcome> => {
+  const batch = await claimBatch(rt, target.serverId);
   if (batch.length === 0) return { kind: 'empty' };
-  const ids = batch.map((e) => e.id);
   try {
-    const results = await withTimeout(rt.deps.send(batch.map(toCommand)), rt.timeoutMs);
+    const results = await withTimeout(target.send(batch.map(toCommand)), rt.timeoutMs);
     const settled = await recordResults(rt, results);
     if (settled === 0) return { kind: 'error', sent: 0, error: 'no command in the batch settled (unsupported, blocked or missing results)' };
     return { kind: 'progress', sent: settled };
   } catch (error: unknown) {
-    return recordError(rt, ids, errorText(error));
+    if (isServerMismatchError(error)) return recordMismatch(rt, batch, error);
+    return recordError(rt, batch.map((e) => e.id), errorText(error));
   }
 };
 
-const enterBackoff = (rt: Runtime, sent: number, error: string): DrainResult => {
+const bumpBackoff = (rt: Runtime): Date => {
   const failures = rt.cell.backoff.failures + 1;
   const retryAtMs = rt.deps.now().getTime() + backoffDelayMs(failures, rt.baseMs, rt.maxMs);
   rt.cell.backoff = { failures, retryAtMs };
-  return { status: 'backoff', retryAt: new Date(retryAtMs), sent, error };
+  return new Date(retryAtMs);
 };
 
+const enterBackoff = (rt: Runtime, sent: number, error: string): DrainResult =>
+  ({ status: 'backoff', retryAt: bumpBackoff(rt), sent, error });
+
+const mismatchResult = (rt: Runtime, sent: number, error: ServerMismatchError): DrainResult => ({
+  status: 'server_mismatch',
+  expectedServerId: error.expectedServerId,
+  serverId: error.actualServerId,
+  retryAt: bumpBackoff(rt),
+  sent,
+});
+
 /** Send batches until none are ready or one fails (entries stay `sent`; same ids next time). */
-const runDrain = async (rt: Runtime, serverId: string): Promise<DrainResult> => {
+const runDrain = async (rt: Runtime, target: DrainTarget): Promise<DrainResult> => {
   let sent = 0;
   for (;;) {
-    const outcome = await sendBatch(rt, serverId);
+    const outcome = await sendBatch(rt, target);
+    if (outcome.kind === 'mismatch') return mismatchResult(rt, sent, outcome.error);
     if (outcome.kind === 'error') return enterBackoff(rt, sent, outcome.error);
     if (outcome.kind === 'empty') break;
     sent += outcome.sent;
@@ -163,13 +224,13 @@ const runDrain = async (rt: Runtime, serverId: string): Promise<DrainResult> => 
 };
 
 const startDrain = (rt: Runtime, force: boolean): Promise<DrainResult> => {
-  const serverId = rt.deps.getServerId();
-  if (serverId === null) return Promise.resolve({ status: 'offline' });
+  const target = rt.deps.getTarget();
+  if (target === null) return Promise.resolve({ status: 'offline' });
   const { retryAtMs } = rt.cell.backoff;
   if (!force && rt.deps.now().getTime() < retryAtMs) {
     return Promise.resolve({ status: 'backoff', retryAt: new Date(retryAtMs), sent: 0 });
   }
-  return runDrain(rt, serverId);
+  return runDrain(rt, target);
 };
 
 /** Single-flight: a call during a run gets that run's promise. */
@@ -188,19 +249,30 @@ const missingServerError = (now: Date): Error =>
       'prepare offline data while connected so the server_id is recorded',
   );
 
-/** Appending is the UI's acknowledgement: no network call is awaited. */
-const enqueueEntry = (rt: Runtime, input: OutboxCommandInput): Promise<OutboxEntry> => {
-  const serverId = rt.deps.getKnownServerId();
+const entryById = (log: OutboxLog, id: string): OutboxEntry => {
+  const entry = log.entries.find((e) => e.id === id);
+  if (!entry) throw new Error(`outbox.enqueue: entry ${id} missing right after append`);
+  return entry;
+};
+
+/**
+ * Appending is the UI's acknowledgement: no network call is awaited.
+ * `opts.serverId` stamps the identity of the data the command came from;
+ * `opts.id` makes the append idempotent (an id already logged is a no-op).
+ */
+const enqueueEntry = (rt: Runtime, input: OutboxCommandInput, opts: EnqueueOptions = {}): Promise<OutboxEntry> => {
+  const serverId = opts.serverId ?? rt.deps.getKnownServerId();
   if (serverId === null) return Promise.reject(missingServerError(rt.deps.now()));
+  const id = opts.id ?? rt.deps.newId();
   return rt.withLog((log) => {
-    const next = appendEntry(log, input, { id: rt.deps.newId(), now: rt.deps.now(), serverId });
-    return { log: next, value: next.entries[next.entries.length - 1] };
+    const next = appendEntry(log, input, { id, now: rt.deps.now(), serverId });
+    return { log: next, value: entryById(next, id) };
   });
 };
 
 const createRuntime = (deps: DrainerDeps): Runtime => ({
   deps,
-  withLog: createLogLock(deps.storage),
+  ...createLogLock(deps.storage),
   batchSize: deps.batchSize ?? 50,
   timeoutMs: deps.timeoutMs ?? 30_000,
   baseMs: deps.backoffBaseMs ?? 2_000,
@@ -208,17 +280,25 @@ const createRuntime = (deps: DrainerDeps): Runtime => ({
   cell: { backoff: NO_BACKOFF, inFlight: null },
 });
 
+const reissue = (rt: Runtime, id: string): Promise<boolean> =>
+  rt.withLog((log) => {
+    const out = reissueEntry(log, id, rt.deps.newId());
+    return { log: out.log, value: out.reissued };
+  });
+
+const discard = (rt: Runtime, id: string): Promise<DiscardResult> =>
+  rt.withLog((log) => {
+    const out = discardEntry(log, id, rt.deps.getKnownServerId());
+    return { log: out.log, value: out.result };
+  });
+
 export const createDrainer = (deps: DrainerDeps): Drainer => {
   const rt = createRuntime(deps);
   return {
-    enqueue: (input) => enqueueEntry(rt, input),
+    enqueue: (input, opts) => enqueueEntry(rt, input, opts),
     drain: (opts) => drainOnce(rt, opts?.force ?? false),
-    retry: (id) => rt.withLog((log) => ({ log: retryEntry(log, id), value: undefined })),
-    discard: (id) =>
-      rt.withLog((log) => {
-        const result = discardEntry(log, id);
-        return { log: result.log, value: result.removed };
-      }),
-    getLog: () => rt.withLog((log) => ({ log, value: log })),
+    reissue: (id) => reissue(rt, id),
+    discard: (id) => discard(rt, id),
+    getLog: () => rt.readLog(),
   };
 };
