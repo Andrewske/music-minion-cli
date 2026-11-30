@@ -234,7 +234,9 @@ Done when: airplane mode for an hour, cold-launch the app, play `2026` shuffled 
 - Backend `POST /api/offline/commands` with receipts table, handling `play.record` via a new `import_play(track_id, started_at, ended_at, listened_ms, reason, source_type)` that inserts one completed row with explicit times in one transaction (no 15-minute dedup; the command id is the dedup).
 - Delete the no-op `/tracks/{id}/scrobble` and its callers.
 
-Tests: pytest for receipts (duplicate id -> one row, same id different payload -> 422, concurrent duplicates serialize), explicit timestamps preserved. Vitest for the drainer (lost response -> same id resent, conflict blocks dependents only, server mismatch quarantines). Kill-and-restart test for the outbox file.
+Status contract (as built in PR #136): per-command `applied | duplicate | conflict | invalid | mismatch | unsupported` inside an HTTP 200; `mismatch` = same id, different payload; `unsupported` = unknown kind, no receipt stored, client keeps it pending and retries after a server upgrade; an unexpected server error returns HTTP 500 with no receipt, so the client resends the same id.
+
+Tests: pytest for receipts (duplicate id -> one row, same id different payload -> mismatch, concurrent duplicates serialize), explicit timestamps preserved. Vitest for the drainer (lost response -> same id resent, conflict blocks dependents only, server mismatch quarantines). Kill-and-restart test for the outbox file.
 
 ### Phase 4: offline curation (2 to 3 sessions) -> PRs 5a, 5b
 
