@@ -24,6 +24,18 @@ vi.mock('../stores/playerStore', () => ({
 
 vi.mock('./e2eHooks', () => ({
   resolveStreamUrl: (id: number) => `http://test/tracks/${id}/stream`,
+  isBadStreamTarget: () => false,
+}));
+
+const dropRelpath = vi.fn();
+const localEntries: Record<string, string> = {};
+vi.mock('../stores/localLibraryStore', () => ({
+  useLocalLibraryStore: {
+    getState: () => ({
+      lookup: (relpath: string | null | undefined) => (relpath ? localEntries[relpath] ?? null : null),
+      dropRelpath,
+    }),
+  },
 }));
 
 vi.mock('@music-minion/shared', async (importOriginal) => {
@@ -45,6 +57,7 @@ describe('handlePlaybackEvent error path', () => {
     setMediaItem.mockClear();
     next.mockClear();
     setPlaybackError.mockClear();
+    dropRelpath.mockClear();
   });
   afterEach(() => {
     vi.useRealTimers();
@@ -77,5 +90,35 @@ describe('handlePlaybackEvent error path', () => {
 
     expect(setMediaItem).toHaveBeenCalledTimes(1);
     expect(setPlaybackError).not.toHaveBeenCalled();
+  });
+
+  it('falls back from a failed on-device file to the stream without probing', async () => {
+    localEntries['EDM/2026/dead.mp3'] = 'content://local/dead.mp3';
+    const shared = await import('@music-minion/shared');
+    const probe = vi.mocked(shared.probeStreamForReauth);
+    probe.mockClear();
+    const { resolvePlaybackUri } = await import('./playbackSource');
+    const { handlePlaybackEvent, resetRetryTracking } = await import('./playbackEvents');
+    resetRetryTracking();
+
+    const source = resolvePlaybackUri({ id: 7, library_relpath: 'EDM/2026/dead.mp3' });
+    expect(source).toEqual({ kind: 'local', url: 'content://local/dead.mp3', relpath: 'EDM/2026/dead.mp3' });
+
+    handlePlaybackEvent(errorEvent);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(dropRelpath).toHaveBeenCalledWith('EDM/2026/dead.mp3');
+    expect(probe).not.toHaveBeenCalled();
+    expect(setMediaItem).toHaveBeenCalledTimes(1);
+    expect(setMediaItem.mock.calls[0][0].url).toBe('http://test/tracks/7/stream');
+    expect(setPlaybackError).not.toHaveBeenCalled();
+
+    // The stream failing too goes through the normal policy (probe → retry).
+    await vi.advanceTimersByTimeAsync(300);
+    handlePlaybackEvent(errorEvent);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(setMediaItem).toHaveBeenCalledTimes(2);
+    expect(dropRelpath).toHaveBeenCalledTimes(1);
+    delete localEntries['EDM/2026/dead.mp3'];
   });
 });
