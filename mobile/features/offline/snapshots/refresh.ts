@@ -14,7 +14,6 @@ import {
   withMeta,
   withSelection,
   type PlaylistSnapshot,
-  type PlaylistSummary,
   type SnapshotIndex,
   type SnapshotTrack,
   type StoredComparisonSnapshot,

@@ -4,6 +4,12 @@
  * session's assign/unassign commands are still on their way: the server
  * would act on stale membership. They wait (bounded) for the outbox to
  * settle for the session, and stop with a clear message on a conflict.
+ *
+ * The wait reads the durable outbox file, not the UI mirror (which is
+ * published after the append), and runs inside a per-session lock that
+ * membership writes also take (`createSessionGate`): an assign can't be half
+ * admitted (tapped, not yet on disk) while Finish/Apply checks for pending
+ * changes, and can't slip in between the check and the action.
  */
 import type { OutboxEntry, OutboxLog } from '../outbox/outboxTypes';
 
@@ -43,9 +49,10 @@ export const settleVerdict = (status: SessionSyncStatus): SettleVerdict => {
 };
 
 export interface SettleDeps {
-  readonly getLog: () => OutboxLog;
-  /** Called with each new log; returns an unsubscribe. */
-  readonly subscribe: (listener: (log: OutboxLog) => void) => () => void;
+  /** The durable outbox file (queued behind pending writes), never the UI mirror. */
+  readonly readLog: () => Promise<OutboxLog>;
+  /** Called whenever the outbox may have changed; returns an unsubscribe. */
+  readonly subscribe: (listener: () => void) => () => void;
   /** Push the outbox now (a forced drain). */
   readonly kick: () => void;
   readonly setTimer: (fn: () => void, ms: number) => () => void;
@@ -53,19 +60,87 @@ export interface SettleDeps {
   readonly timeoutMs?: number;
 }
 
-/** Resolves once nothing for `sessionId` is in flight; rejects on a conflict or after the timeout. */
-export const waitForSessionSettled = (deps: SettleDeps, sessionId: string): Promise<void> => {
-  const check = (log: OutboxLog): SettleVerdict => settleVerdict(sessionSyncStatus(log, sessionId, deps.serverId));
-  const first = check(deps.getLog());
-  if (first.kind === 'ready') return Promise.resolve();
-  if (first.kind === 'stop') return Promise.reject(new Error(first.message));
-  return new Promise<void>((resolve, reject) => {
-    const finish = (err: Error | null): void => { unsubscribe(); cancel(); if (err) reject(err); else resolve(); };
-    const unsubscribe = deps.subscribe((log) => {
-      const v = check(log);
-      if (v.kind !== 'wait') finish(v.kind === 'stop' ? new Error(v.message) : null);
-    });
-    const cancel = deps.setTimer(() => finish(new Error(timeoutMessage(sessionSyncStatus(deps.getLog(), sessionId, deps.serverId).pending))), deps.timeoutMs ?? SETTLE_TIMEOUT_MS);
+const statusOf = async (deps: SettleDeps, sessionId: string): Promise<SessionSyncStatus> =>
+  sessionSyncStatus(await deps.readLog(), sessionId, deps.serverId);
+
+/** Re-reads the durable log on every change notice until it settles, fails, or times out. */
+const watch = (deps: SettleDeps, sessionId: string): Promise<void> =>
+  new Promise<void>((resolve, reject) => {
+    const cell = { done: false };
+    const finish = (err: Error | null): void => {
+      if (cell.done) return;
+      cell.done = true;
+      unsubscribe();
+      cancel();
+      if (err) reject(err);
+      else resolve();
+    };
+    const recheck = (): void => {
+      void statusOf(deps, sessionId).then((status) => {
+        const v = settleVerdict(status);
+        if (v.kind !== 'wait') finish(v.kind === 'stop' ? new Error(v.message) : null);
+      }, (err: unknown) => finish(err instanceof Error ? err : new Error(String(err))));
+    };
+    const unsubscribe = deps.subscribe(recheck);
+    const onTimeout = (): void => {
+      void statusOf(deps, sessionId).then((s) => finish(new Error(timeoutMessage(s.pending))), () => finish(new Error(timeoutMessage(0))));
+    };
+    const cancel = deps.setTimer(onTimeout, deps.timeoutMs ?? SETTLE_TIMEOUT_MS);
     deps.kick();
+    recheck(); // a change between the first read and subscribing is not missed
   });
+
+/** Resolves once nothing for `sessionId` is in flight; rejects on a conflict or after the timeout. */
+export const waitForSessionSettled = async (deps: SettleDeps, sessionId: string): Promise<void> => {
+  const first = settleVerdict(await statusOf(deps, sessionId));
+  if (first.kind === 'ready') return;
+  if (first.kind === 'stop') throw new Error(first.message);
+  await watch(deps, sessionId);
+};
+
+/** One lock per key: calls for the same key run one at a time, in call order. */
+export interface KeyedLock {
+  readonly run: <T>(key: string, fn: () => Promise<T>) => Promise<T>;
+}
+
+export const createKeyedLock = (): KeyedLock => {
+  const tails = new Map<string, Promise<unknown>>();
+  return {
+    run: <T>(key: string, fn: () => Promise<T>): Promise<T> => {
+      const run = (tails.get(key) ?? Promise.resolve()).then(fn);
+      const tail = run.catch(() => undefined);
+      tails.set(key, tail);
+      void tail.then(() => { if (tails.get(key) === tail) tails.delete(key); });
+      return run;
+    },
+  };
+};
+
+export interface SessionGate {
+  /** A membership write (outbox append or linked-bucket REST call), admitted under the session's lock. */
+  readonly write: <T>(sessionId: string, fn: () => Promise<T>) => Promise<T>;
+  /**
+   * A membership-dependent action on `sessionId`: under the same lock, wait
+   * for the session's outbox entries (durable log) to land, then run `fn`.
+   * `onWaiting(true/false)` brackets the wait (status bar "Syncing…").
+   */
+  readonly settled: <T>(sessionId: string, fn: () => Promise<T>, onWaiting?: (waiting: boolean) => void) => Promise<T>;
+}
+
+/** `deps()` is read per call so the known server id is current. */
+export const createSessionGate = (deps: () => SettleDeps): SessionGate => {
+  const lock = createKeyedLock();
+  return {
+    write: (sessionId, fn) => lock.run(sessionId, fn),
+    settled: (sessionId, fn, onWaiting) =>
+      lock.run(sessionId, async () => {
+        onWaiting?.(true);
+        try {
+          await waitForSessionSettled(deps(), sessionId);
+        } finally {
+          onWaiting?.(false);
+        }
+        return fn();
+      }),
+  };
 };

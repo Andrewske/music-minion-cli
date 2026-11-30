@@ -1,39 +1,24 @@
 /**
- * Wait for one organizer session's outbox commands to reach the server before
- * an online action that depends on its membership (features/offline/organizer/settle.ts).
+ * Run an organizer action that depends on one session's membership through
+ * the app's session gate (features/offline/organizer/settle.ts): under the
+ * session's lock, after its outbox commands reached the server.
  * `syncing` is true while waiting, for the status bar's "Syncing…" line.
  */
 import { useCallback, useState } from 'react';
-import { waitForSessionSettled, type SettleDeps } from '../features/offline/organizer/settle';
-import { outboxService, useConnectivityStore, useOutboxStore } from '../stores/offlineStores';
-
-const settleDeps = (): SettleDeps => ({
-  getLog: () => useOutboxStore.getState().log,
-  subscribe: (listener) => useOutboxStore.subscribe((s) => listener(s.log)),
-  kick: () => { void outboxService.drain(true); },
-  setTimer: (fn, ms) => {
-    const t = setTimeout(fn, ms);
-    return () => clearTimeout(t);
-  },
-  serverId: useConnectivityStore.getState().knownServerId,
-});
+import { organizerGate } from '../stores/offlineStores';
 
 export interface SessionSettle {
   readonly syncing: boolean;
-  /** Resolves when `sessionId` has nothing in flight; rejects with a user-facing message otherwise. */
-  readonly ensureSettled: (sessionId: string | undefined) => Promise<void>;
+  /**
+   * Runs `fn` once `sessionId` (the session the action targets) has nothing
+   * in flight; rejects with a user-facing message otherwise. No session: runs `fn` directly.
+   */
+  readonly runSettled: <T>(sessionId: string | undefined, fn: () => Promise<T>) => Promise<T>;
 }
 
 export function useSessionSettle(): SessionSettle {
   const [syncing, setSyncing] = useState(false);
-  const ensureSettled = useCallback(async (sessionId: string | undefined): Promise<void> => {
-    if (!sessionId) return;
-    setSyncing(true);
-    try {
-      await waitForSessionSettled(settleDeps(), sessionId);
-    } finally {
-      setSyncing(false);
-    }
-  }, []);
-  return { syncing, ensureSettled };
+  const runSettled = useCallback(<T,>(sessionId: string | undefined, fn: () => Promise<T>): Promise<T> =>
+    sessionId ? organizerGate.settled(sessionId, fn, setSyncing) : fn(), []);
+  return { syncing, runSettled };
 }

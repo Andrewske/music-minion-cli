@@ -32,7 +32,7 @@ import type { PreparedSession } from '../features/offline/organizer/sessionSnaps
 import { writeMembership, type MembershipWriteDeps } from '../features/offline/organizer/writes';
 import type { SnapshotTrack } from '../features/offline/snapshots/snapshots';
 import {
-  currentTarget, enqueueCommand, liveCallsFor, outboxDrainer, useConnectivityStore, useOrganizerSnapshotStore, useOutboxStore,
+  currentTarget, enqueueCommand, liveCallsFor, organizerGate, outboxDrainer, useConnectivityStore, useOrganizerSnapshotStore, useOutboxStore,
 } from '../stores/offlineStores';
 
 interface UsePlaylistOrganizerOptions {
@@ -200,9 +200,9 @@ export function usePlaylistOrganizer({ playlistId, sessionId, enabled = true }: 
     (action: OrganizerAction): string | null => actionBlockedReason(action, { reachable, session }),
     [reachable, session]
   );
-  const { syncing, ensureSettled } = useSessionSettle();
-  const settle = useCallback(() => ensureSettled(session?.id), [ensureSettled, session?.id]);
-  const mutations = useServerMutations(queryClient, queryKey, session, { gate: blockedReason, settle });
+  const { syncing, runSettled } = useSessionSettle();
+  const settled = useCallback(<T,>(fn: () => Promise<T>): Promise<T> => runSettled(session?.id, fn), [runSettled, session?.id]);
+  const mutations = useServerMutations(queryClient, queryKey, session, { gate: blockedReason, settled });
   // Commands carry the identity of the copy they were made from.
   const serverId = copyServerId(base, prepared, liveServerId);
   const membership = useMembership(queryClient, queryKey, session, serverId);
@@ -228,13 +228,17 @@ export function usePlaylistOrganizer({ playlistId, sessionId, enabled = true }: 
 
 type MembershipActions = Pick<UsePlaylistOrganizerReturn, 'assignTrack' | 'unassignTrack'>;
 
-/** Assign/unassign: acknowledged once the outbox has the command on disk. */
+/**
+ * Assign/unassign: acknowledged once the outbox has the command on disk (or,
+ * for a linked bucket, once the REST call returned). Admitted under the
+ * session's gate, so Finish/Apply never sees a half-admitted write.
+ */
 function useMembership(queryClient: QueryClient, queryKey: readonly unknown[], session: BucketSession | undefined, serverId: string | null): MembershipActions {
   const write = useCallback(
     async (action: 'assign' | 'unassign', bucketId: string, trackId: number): Promise<void> => {
       const bucket = session?.buckets.find((b) => b.id === bucketId);
       if (!session || !bucket) throw new Error(`Organizer ${action}: bucket ${bucketId} is not in the loaded session`);
-      await writeMembership(membershipDeps(queryClient, queryKey, serverId), action, session, bucket, trackId);
+      await organizerGate.write(session.id, () => writeMembership(membershipDeps(queryClient, queryKey, serverId), action, session, bucket, trackId));
     },
     [queryClient, queryKey, session, serverId]
   );
@@ -255,8 +259,8 @@ type Invalidate = () => Promise<void>;
 
 interface Guards {
   readonly gate: Gate;
-  /** Waits for this session's outbox entries to land; rejects with the reason it can't. */
-  readonly settle: () => Promise<void>;
+  /** Runs `fn` under this session's gate once its outbox entries landed; rejects with the reason it can't. */
+  readonly settled: <T>(fn: () => Promise<T>) => Promise<T>;
 }
 
 /** Run `fn` only when `action` is allowed right now; otherwise reject with the reason. */
@@ -269,15 +273,12 @@ const gated = <A extends unknown[], R>(
   return reason === null ? fn(...args) : Promise.reject(new Error(reason));
 };
 
-/** `gated`, and the server must have this session's assigns first (membership-dependent actions). */
+/** `gated`, and the server must have this session's assigns first, with no assign admitted meanwhile (membership-dependent actions). */
 const gatedAfterSync = <A extends unknown[], R>(
   guards: Guards,
   action: OrganizerAction,
   fn: (...args: A) => Promise<R>
-): ((...args: A) => Promise<R>) => gated(guards.gate, action, async (...args: A): Promise<R> => {
-  await guards.settle();
-  return fn(...args);
-});
+): ((...args: A) => Promise<R>) => gated(guards.gate, action, (...args: A): Promise<R> => guards.settled(() => fn(...args)));
 
 function useBucketMutations(invalidate: Invalidate, session: BucketSession | undefined, guards: Guards): Pick<ServerActions, 'createBucket' | 'updateBucket' | 'deleteBucket'> {
   const { gate } = guards;

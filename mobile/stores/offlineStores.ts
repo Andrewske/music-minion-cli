@@ -15,6 +15,7 @@ import { createOutboxService } from '../features/offline/outbox/outboxService';
 import type { EnqueueOptions, OutboxEntry } from '../features/offline/outbox/outboxTypes';
 import { createSend } from '../features/offline/outbox/send';
 import { createOrganizerSnapshotStore } from '../features/offline/organizer/organizerSnapshotStore';
+import { createSessionGate } from '../features/offline/organizer/settle';
 import { createSnapshotStore } from '../features/offline/snapshots/snapshotStore';
 import { deleteJsonFile, readJsonFile, writeJsonFile } from '../features/offline/storage/jsonFile';
 import { readForServer } from '../features/offline/storage/serverScope';
@@ -107,3 +108,19 @@ export const useOrganizerSnapshotStore = createOrganizerSnapshotStore({
   now: () => Date.now(),
   ...journalDeps,
 });
+
+/**
+ * One gate per app for organizer sessions: membership writes and the actions
+ * that depend on membership (apply, finish, delete, reorder, switch) take the
+ * same per-session lock, and those actions settle against the outbox file.
+ */
+export const organizerGate = createSessionGate(() => ({
+  readLog: () => outboxDrainer.getLog(),
+  subscribe: (listener) => useOutboxStore.subscribe(() => listener()),
+  kick: () => { void outboxService.drain(true); },
+  setTimer: (fn, ms) => {
+    const t = setTimeout(fn, ms);
+    return () => clearTimeout(t);
+  },
+  serverId: knownServerId(),
+}));
