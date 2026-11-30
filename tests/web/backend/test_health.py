@@ -12,7 +12,9 @@ def test_health_ok_when_db_answers() -> None:
     response = TestClient(main.app).get("/health")
 
     assert response.status_code == 200
-    assert response.json() == {"status": "healthy"}
+    body = response.json()
+    assert body["status"] == "healthy"
+    assert body["server_id"] is None or isinstance(body["server_id"], str)
 
 
 def test_health_503_when_db_fails(monkeypatch: pytest.MonkeyPatch) -> None:
