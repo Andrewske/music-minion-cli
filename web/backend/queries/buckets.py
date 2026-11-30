@@ -494,7 +494,9 @@ def update_bucket(
             "track_ids": track_ids,
             "linked_playlist_id": link_row["playlist_id"] if link_row else None,
             "linked_playlist_name": link_row["name"] if link_row else None,
-            "linked_playlist_soundcloud_id": link_row["soundcloud_playlist_id"] if link_row else None,
+            "linked_playlist_soundcloud_id": link_row["soundcloud_playlist_id"]
+            if link_row
+            else None,
         }
 
 
@@ -674,69 +676,90 @@ def shuffle_bucket_tracks(bucket_id: str) -> list[int]:
         return new_order
 
 
+def insert_bucket_track(
+    conn: sqlite3.Connection, bucket_id: str, track_id: int
+) -> tuple[int, bool]:
+    """Add track at the end of the bucket. Caller commits.
+
+    Returns (position, inserted). An existing membership is left untouched;
+    ``position`` is then the slot a new row would have taken (online callers
+    have always reported it this way).
+    """
+    next_position = conn.execute(
+        """
+        SELECT COALESCE(MAX(position), -1) + 1 as next_position
+        FROM bucket_tracks
+        WHERE bucket_id = ?
+        """,
+        (bucket_id,),
+    ).fetchone()["next_position"]
+    inserted = conn.execute(
+        """
+        INSERT INTO bucket_tracks (id, bucket_id, track_id, position)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(bucket_id, track_id) DO NOTHING
+        """,
+        (uuid.uuid4().hex, bucket_id, track_id, next_position),
+    ).rowcount
+    return next_position, bool(inserted)
+
+
+def add_bucket_emoji(
+    conn: sqlite3.Connection, bucket_id: str, emoji_id: str | None, track_id: int
+) -> None:
+    """Tag the track with the bucket's emoji (no-op without one). Caller commits."""
+    if emoji_id:
+        add_emoji_to_track_mutation(
+            track_id, emoji_id, conn, source_type="bucket", source_id=bucket_id
+        )
+
+
+def remove_bucket_track(
+    conn: sqlite3.Connection, bucket_id: str, emoji_id: str | None, track_id: int
+) -> bool:
+    """Remove track from bucket plus the bucket's emoji. Caller commits.
+
+    Returns False (and changes nothing) when the track is not in the bucket.
+    """
+    present = conn.execute(
+        "SELECT 1 FROM bucket_tracks WHERE bucket_id = ? AND track_id = ?",
+        (bucket_id, track_id),
+    ).fetchone()
+    if not present:
+        return False
+    if emoji_id:
+        remove_emoji_from_track_mutation(
+            track_id, emoji_id, conn, source_id=bucket_id, force=True
+        )
+    conn.execute(
+        "DELETE FROM bucket_tracks WHERE bucket_id = ? AND track_id = ?",
+        (bucket_id, track_id),
+    )
+    return True
+
+
+def _bucket_emoji_row(conn: sqlite3.Connection, bucket_id: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT id, session_id, emoji_id FROM buckets WHERE id = ?", (bucket_id,)
+    ).fetchone()
+
+
 def assign_track_to_bucket(bucket_id: str, track_id: int) -> dict[str, Any] | None:
-    """Assign track to bucket.
-
-    Steps:
-    1. Add to bucket at end
-    2. If bucket has emoji, add it to track with source_id=bucket_id
-    3. Sync to linked playlist if bucket is linked
-
-    Args:
-        bucket_id: UUID of the bucket
-        track_id: ID of the track to assign
+    """Assign track to bucket, tag it with the bucket's emoji, then sync the
+    linked playlist (separate commit).
 
     Returns:
         Dict with bucket_id, track_id, position, or None if bucket not found
     """
     with get_db_connection() as conn:
-        # Get bucket info
-        cursor = conn.execute(
-            """
-            SELECT id, session_id, emoji_id
-            FROM buckets
-            WHERE id = ?
-            """,
-            (bucket_id,),
-        )
-        bucket = cursor.fetchone()
-
+        bucket = _bucket_emoji_row(conn, bucket_id)
         if not bucket:
             return None
-
-        emoji_id = bucket["emoji_id"]
-
-        # Get next position in this bucket
-        position_cursor = conn.execute(
-            """
-            SELECT COALESCE(MAX(position), -1) + 1 as next_position
-            FROM bucket_tracks
-            WHERE bucket_id = ?
-            """,
-            (bucket_id,),
-        )
-        next_position = position_cursor.fetchone()["next_position"]
-
-        # Add track to bucket
-        bucket_track_id = uuid.uuid4().hex
-        conn.execute(
-            """
-            INSERT INTO bucket_tracks (id, bucket_id, track_id, position)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(bucket_id, track_id) DO NOTHING
-            """,
-            (bucket_track_id, bucket_id, track_id, next_position),
-        )
-
-        # Add bucket's emoji to track (if exists)
-        if emoji_id:
-            add_emoji_to_track_mutation(
-                track_id, emoji_id, conn, source_type="bucket", source_id=bucket_id
-            )
-
+        next_position, _ = insert_bucket_track(conn, bucket_id, track_id)
+        # Online path re-applies the emoji even when already a member.
+        add_bucket_emoji(conn, bucket_id, bucket["emoji_id"], track_id)
         conn.commit()
 
-        # Sync to linked playlist (if bucket is linked)
         sync_track_to_linked_playlist(bucket_id, track_id)
 
         logger.info(f"Assigned track {track_id} to bucket {bucket_id}")
@@ -748,56 +771,20 @@ def assign_track_to_bucket(bucket_id: str, track_id: int) -> dict[str, Any] | No
 
 
 def unassign_track(bucket_id: str, track_id: int) -> bool:
-    """Remove track from bucket, remove bucket's emoji from track.
-
-    Args:
-        bucket_id: UUID of the bucket
-        track_id: ID of the track to unassign
+    """Remove track from bucket and the bucket's emoji, then unsync the linked
+    playlist (separate commit).
 
     Returns:
-        True if unassigned, False if not found
+        True if unassigned, False if bucket or membership not found
     """
     with get_db_connection() as conn:
-        # Get bucket's emoji
-        cursor = conn.execute(
-            """
-            SELECT emoji_id FROM buckets WHERE id = ?
-            """,
-            (bucket_id,),
-        )
-        bucket = cursor.fetchone()
-
+        bucket = _bucket_emoji_row(conn, bucket_id)
         if not bucket:
             return False
-
-        # Check if track is in this bucket
-        track_cursor = conn.execute(
-            """
-            SELECT id FROM bucket_tracks
-            WHERE bucket_id = ? AND track_id = ?
-            """,
-            (bucket_id, track_id),
-        )
-        if not track_cursor.fetchone():
+        if not remove_bucket_track(conn, bucket_id, bucket["emoji_id"], track_id):
             return False
-
-        # Remove bucket's emoji from track (if exists)
-        if bucket["emoji_id"]:
-            remove_emoji_from_track_mutation(
-                track_id, bucket["emoji_id"], conn, source_id=bucket_id, force=True
-            )
-
-        # Remove from bucket
-        conn.execute(
-            """
-            DELETE FROM bucket_tracks
-            WHERE bucket_id = ? AND track_id = ?
-            """,
-            (bucket_id, track_id),
-        )
         conn.commit()
 
-        # Unsync from linked playlist (if bucket is linked)
         unsync_track_from_linked_playlist(bucket_id, track_id)
 
         logger.info(f"Unassigned track {track_id} from bucket {bucket_id}")
@@ -1245,7 +1232,9 @@ def pull_linked_tracks(bucket_id: str) -> int | None:
         _apply_bucket_emoji(conn, bucket_id, bucket["emoji_id"], track_ids)
         conn.commit()
 
-    logger.info(f"Pulled {len(track_ids)} linked-playlist tracks into bucket {bucket_id}")
+    logger.info(
+        f"Pulled {len(track_ids)} linked-playlist tracks into bucket {bucket_id}"
+    )
     return len(track_ids)
 
 
@@ -1288,7 +1277,7 @@ def sync_existing_bucket_tracks_to_playlist(bucket_id: str, playlist_id: int) ->
         existing_cursor = conn.execute(
             f"""
             SELECT track_id FROM playlist_tracks
-            WHERE playlist_id = ? AND track_id IN ({','.join('?' * len(bucket_track_ids))})
+            WHERE playlist_id = ? AND track_id IN ({",".join("?" * len(bucket_track_ids))})
             """,
             (playlist_id, *bucket_track_ids),
         )
@@ -1310,7 +1299,10 @@ def sync_existing_bucket_tracks_to_playlist(bucket_id: str, playlist_id: int) ->
         # Batch insert all new tracks
         conn.executemany(
             "INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES (?, ?, ?)",
-            [(playlist_id, tid, next_position + i) for i, tid in enumerate(new_track_ids)],
+            [
+                (playlist_id, tid, next_position + i)
+                for i, tid in enumerate(new_track_ids)
+            ],
         )
         conn.commit()
 
@@ -1507,4 +1499,3 @@ def _move_hidden_rows_to_end(
         "UPDATE bucket_tracks SET position = ? WHERE id = ?",
         [(start + i, row_id) for i, row_id in enumerate(hidden)],
     )
-
