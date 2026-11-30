@@ -37,7 +37,7 @@ import {
 } from '@music-minion/shared';
 import { usePlayerStore } from '../stores/playerStore';
 import { dropFailedLocalFile, loadedLocalSource, resolveStreamSource } from './playbackSource';
-import { handleLocalPlaybackEvent, localOwnsPlayback } from '../stores/localPlayer';
+import { handleLocalPlaybackEvent, localOwnsPlayback, routeByOwner } from '../stores/localPlayer';
 
 /** Same physical event surfacing twice (dual listeners, fg/bg edge) lands well inside this. */
 const DEDUPE_WINDOW_MS = 1_000;
@@ -221,7 +221,12 @@ function applyErrorPolicy(trackId: number | null, now: number): void {
 export function handlePlaybackEvent(event: BackgroundEvent): Promise<void> {
   // Local mode: the local driver owns every event (incl. an Ended that raced
   // the takeover, which advances the local queue instead of POSTing /next).
-  if (localOwnsPlayback()) return handleLocalPlaybackEvent(event);
+  // Routed after the local restore: a backlogged event replayed into a
+  // freshly booted (headless) runtime must reach the persisted owner.
+  return routeByOwner(() => handleLocalPlaybackEvent(event), () => handleServerEvent(event));
+}
+
+function handleServerEvent(event: BackgroundEvent): Promise<void> {
   switch (event.type) {
     case Event.PlaybackStateChanged: {
       if (event.state === PlaybackState.Ready) {

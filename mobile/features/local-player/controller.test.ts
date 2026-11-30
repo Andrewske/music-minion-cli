@@ -3,11 +3,11 @@ import { createPlayerStore } from '@music-minion/shared';
 import type { PlayContext, PlayerStore, Track } from '@music-minion/shared';
 import type { StoreApi, UseBoundStore } from 'zustand';
 import {
-  isLocalOrganizerFor, maybeTakeOver, playLocally, playOrganizer, playTracks, resumeOnServer, syncOrganizerQueue,
-  watchConnectivity,
+  RESUME_CONFLICT_MESSAGE, RESUME_FAILED_MESSAGE, isLocalOrganizerFor, parsePlayResponse, maybeTakeOver, playLocally, playOrganizer, playTracks,
+  resumeOnServer, syncOrganizerQueue, watchConnectivity,
 } from './controller';
-import type { ControllerDeps, PlayRequestBody } from './controller';
-import { startLocal } from './localDriver';
+import type { ControllerDeps, PlayRequestBody, PlayResult } from './controller';
+import { localNext, startLocal } from './localDriver';
 import { createHarness, track, tracks } from './testHarness';
 import type { Harness } from './testHarness';
 import { parseItemId } from './mediaIds';
@@ -16,6 +16,9 @@ import { createWsConnectivity } from './tempAdapters';
 vi.mock('@rntp/player', async () => (await import('./testHarness')).RNTP_MOCK);
 
 type ServerStore = UseBoundStore<StoreApi<PlayerStore>>;
+
+/** What a 200 from POST /player/play says when the exact track was made current. */
+const accepted = (body: PlayRequestBody): PlayResult => ({ status: 'ok', currentTrackId: body.trackId, positionMs: body.startPositionMs });
 
 const makeServer = (): ServerStore =>
   createPlayerStore({
@@ -29,7 +32,8 @@ interface Ctx {
   h: Harness;
   server: ServerStore;
   deps: ControllerDeps;
-  post: ReturnType<typeof vi.fn>;
+  post: ReturnType<typeof vi.fn<(body: PlayRequestBody) => Promise<PlayResult>>>;
+  cancelled: { count: number };
   connectivity: ReturnType<typeof createWsConnectivity>;
   snapshot: { tracks: readonly Track[] | null; gate: Promise<void> };
   marked: number[];
@@ -40,8 +44,9 @@ function setup(): Ctx {
   const server = makeServer();
   const connectivity = createWsConnectivity(0);
   const snapshot: Ctx['snapshot'] = { tracks: null, gate: Promise.resolve() };
-  const post = vi.fn(async (_body: PlayRequestBody) => true);
+  const post = vi.fn(async (body: PlayRequestBody): Promise<PlayResult> => accepted(body));
   const marked: number[] = [];
+  const cancelled = { count: 0 };
   const deps: ControllerDeps = {
     driver: h.deps,
     server,
@@ -50,8 +55,9 @@ function setup(): Ctx {
     activeMediaId: () => h.rntp.getActiveMediaItem()?.mediaId ?? null,
     postPlay: post,
     markServerLoaded: (id) => { marked.push(id); },
+    cancelServerPlay: async () => { cancelled.count += 1; },
   };
-  return { h, server, deps, post, connectivity, snapshot, marked };
+  return { h, server, deps, post, connectivity, snapshot, marked, cancelled };
 }
 
 /** The phone is the active server device, RNTP playing `activeId` at 42 s. */
@@ -176,55 +182,130 @@ describe('playLocally (comparison A/B)', () => {
   });
 });
 
+describe('parsePlayResponse', () => {
+  it('reads the 200 and 409 shapes from PR #148', () => {
+    expect(parsePlayResponse(200, { queue: [], current_track_id: 1, position_ms: 61_000 })).toEqual({ status: 'ok', currentTrackId: 1, positionMs: 61_000 });
+    const conflict = { detail: { error: 'track_not_in_queue', track_id: 1, current_track_id: null, position_ms: 0 } };
+    expect(parsePlayResponse(409, conflict)).toEqual({ status: 'conflict', currentTrackId: null, positionMs: 0 });
+    expect(parsePlayResponse(500, null)).toEqual({ status: 'failed', message: 'POST /player/play: HTTP 500' });
+  });
+
+  it('a 200 without the new fields (old server) is never mistaken for an exact handback', () => {
+    expect(parsePlayResponse(200, { queue: [] })).toEqual({ status: 'ok', currentTrackId: null, positionMs: null });
+  });
+});
+
 describe('Resume on server', () => {
   async function localPlaying(): Promise<Ctx> {
     const c = setup();
+    c.connectivity.reportWsStatus('connected');
     await startLocal(c.h.deps, { tracks: tracks(1, 2, 3), startTrackId: 1, shuffle: false, context: { type: 'playlist', playlist_id: 7 } });
     c.h.rntp.positionSec = 61;
     return c;
   }
 
-  it('POSTs the current track, context and position to this device, then switches owner', async () => {
+  /** POST that settles when the test says so. */
+  function heldPost(c: Ctx): (result: PlayResult) => void {
+    let finish: (result: PlayResult) => void = () => undefined;
+    c.post.mockReturnValueOnce(new Promise<PlayResult>((r) => { finish = r; }));
+    return (result) => finish(result);
+  }
+
+  const state = (c: Ctx): ReturnType<Ctx['h']['deps']['store']['getState']> => c.h.deps.store.getState();
+
+  it('POSTs the exact current track, context and position to this device, then switches owner', async () => {
     const c = await localPlaying();
     expect(await resumeOnServer(c.deps)).toBe(true);
     expect(c.post).toHaveBeenCalledWith({
       trackId: 1, context: { type: 'playlist', playlist_id: 7 }, targetDeviceId: 'phone-1', sourceDeviceId: 'phone-1', startPositionMs: 61_000,
+      requireExactTrack: true,
     });
-    expect(c.h.deps.store.getState().ownership).toEqual({ owner: 'server', generation: 2 });
+    expect(state(c).ownership).toEqual({ owner: 'server', generation: 2 });
     expect(c.server.getState().currentTrack?.id).toBe(1);
     expect(c.marked).toEqual([1]);
     expect(nativeIds(c)).toEqual([1]); // local items after the current one are gone, current keeps playing
   });
 
+  it('after a takeover, tells the server when and where its own play ended', async () => {
+    const c = setup();
+    c.connectivity.reportWsStatus('connected');
+    serverPlaying(c, 20);
+    c.h.clock.now = Date.parse('2026-11-30T08:00:00Z');
+    await maybeTakeOver(c.deps);
+    c.h.rntp.positionSec = 300;
+    expect(await resumeOnServer(c.deps)).toBe(true);
+    expect(c.post.mock.calls[0]?.[0]).toMatchObject({
+      trackId: 20, startPositionMs: 300_000, requireExactTrack: true,
+      previousPlayEndedAtUtc: '2026-11-30T08:00:00.000Z', previousPlayPositionMs: 42_000,
+    });
+    expect(state(c).takeover).toBeNull();
+  });
+
+  it('a skip while the POST is pending cancels the handback; local keeps playing the new track', async () => {
+    const c = await localPlaying();
+    const finish = heldPost(c);
+    const pending = resumeOnServer(c.deps);
+    await localNext(c.h.deps); // native now plays track 2
+    finish({ status: 'ok', currentTrackId: 1, positionMs: 61_000 });
+    expect(await pending).toBe(false);
+    expect(state(c).ownership.owner).toBe('local');
+    expect(c.h.rntp.getActiveMediaItem()?.mediaId).toBe('L|1|1|2');
+    expect(c.marked).toEqual([]);
+    expect(c.cancelled.count).toBe(1); // the server had adopted track 1 on this device: undo it
+  });
+
+  it('a 409 (track not in the server queue) stays local with a short message', async () => {
+    const c = await localPlaying();
+    c.post.mockResolvedValueOnce({ status: 'conflict', currentTrackId: 456, positionMs: 81_234 });
+    expect(await resumeOnServer(c.deps)).toBe(false);
+    expect(state(c).ownership.owner).toBe('local');
+    expect(state(c).error).toBe(RESUME_CONFLICT_MESSAGE);
+    expect(c.cancelled.count).toBe(0); // 409 changed nothing on the server
+  });
+
+  it('a 200 naming another track or position is not trusted: stays local and undoes the server side', async () => {
+    const c = await localPlaying();
+    c.post.mockResolvedValueOnce({ status: 'ok', currentTrackId: 2, positionMs: 0 });
+    expect(await resumeOnServer(c.deps)).toBe(false);
+    expect(state(c).ownership.owner).toBe('local');
+    expect(state(c).error).toBe(RESUME_CONFLICT_MESSAGE);
+    expect(c.cancelled.count).toBe(1);
+  });
+
   it('a failed POST keeps local playback and shows an error', async () => {
     const c = await localPlaying();
-    c.post.mockResolvedValueOnce(false);
+    c.post.mockResolvedValueOnce({ status: 'failed', message: 'HTTP 500' });
     expect(await resumeOnServer(c.deps)).toBe(false);
-    expect(c.h.deps.store.getState().ownership.owner).toBe('local');
-    expect(c.h.deps.store.getState().error).not.toBeNull();
+    expect(state(c).ownership.owner).toBe('local');
+    expect(state(c).error).toBe(RESUME_FAILED_MESSAGE);
+  });
+
+  it('refuses without the sync WebSocket (the server could not drive this device)', async () => {
+    const c = await localPlaying();
+    c.deps = { ...c.deps, connectivity: { ...c.deps.connectivity, isRemoteControlReady: () => false } };
+    expect(await resumeOnServer(c.deps)).toBe(false);
+    expect(c.post).not.toHaveBeenCalled();
   });
 
   it('a late POST result is dropped when a new local queue started meanwhile', async () => {
     const c = await localPlaying();
-    let finish: (ok: boolean) => void = () => undefined;
-    c.post.mockReturnValueOnce(new Promise<boolean>((r) => { finish = r; }));
+    const finish = heldPost(c);
     const pending = resumeOnServer(c.deps);
     await startLocal(c.h.deps, { tracks: tracks(8, 9), startTrackId: 8, shuffle: false, context: null });
-    finish(false); // late failure
+    finish({ status: 'failed', message: 'timeout' }); // late failure
     expect(await pending).toBe(false);
-    expect(c.h.deps.store.getState().error).toBeNull();
-    expect(c.h.deps.store.getState().ownership.owner).toBe('local');
+    expect(state(c).error).toBeNull();
+    expect(state(c).ownership.owner).toBe('local');
   });
 
   it('a late POST success is dropped too (no surprise handback)', async () => {
     const c = await localPlaying();
-    let finish: (ok: boolean) => void = () => undefined;
-    c.post.mockReturnValueOnce(new Promise<boolean>((r) => { finish = r; }));
+    const finish = heldPost(c);
     const pending = resumeOnServer(c.deps);
     await startLocal(c.h.deps, { tracks: tracks(8, 9), startTrackId: 8, shuffle: false, context: null });
-    finish(true);
+    finish({ status: 'ok', currentTrackId: 1, positionMs: 61_000 });
     expect(await pending).toBe(false);
-    expect(c.h.deps.store.getState().ownership.owner).toBe('local');
+    expect(state(c).ownership.owner).toBe('local');
   });
 });
 

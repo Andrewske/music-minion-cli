@@ -32,9 +32,13 @@ export const pickView = <T>(field: ViewField<T>, owner: PlaybackOwner, server: P
 /** Device transfer means nothing while the phone plays on its own. */
 export const canTransferDevice = (owner: PlaybackOwner): boolean => owner === 'server';
 
-/** "Resume on server" shows only in local mode once the server is back. */
-export const showResumeOnServer = (owner: PlaybackOwner, apiReachable: boolean): boolean =>
-  owner === 'local' && apiReachable;
+/**
+ * "Resume on server" shows only in local mode once the server is back: the
+ * API answers (the POST can land) AND the sync WebSocket is up (the server
+ * can drive this device afterwards).
+ */
+export const showResumeOnServer = (owner: PlaybackOwner, apiReachable: boolean, remoteControlReady: boolean): boolean =>
+  owner === 'local' && apiReachable && remoteControlReady;
 
 export interface TransportActions {
   readonly play: () => void;

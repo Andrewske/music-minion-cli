@@ -9,7 +9,7 @@
 import type { PlayContext, PlayerStore, Track } from '@music-minion/shared';
 import { applyIfCurrent } from './ownership';
 import { parseItemId } from './mediaIds';
-import { handbackSnapshot, releaseToServer, replaceUpcoming, startLocal, takeOver } from './localDriver';
+import { deliverPlays, fenceHolds, handbackSnapshot, releaseToServer, replaceUpcoming, startLocal, takeOver } from './localDriver';
 import type { Handback, LocalDriverDeps } from './localDriver';
 import type { ConnectivityPort, PreparedPlaylistsPort } from './seams';
 
@@ -19,7 +19,44 @@ export interface PlayRequestBody {
   readonly targetDeviceId: string;
   readonly sourceDeviceId: string;
   readonly startPositionMs: number;
+  /** 409 instead of falling back to another track (PR #148). */
+  readonly requireExactTrack?: boolean;
+  /** When the server play the phone took over from really ended (ISO, UTC). */
+  readonly previousPlayEndedAtUtc?: string;
+  /** Position that server play had reached at takeover. */
+  readonly previousPlayPositionMs?: number;
 }
+
+/**
+ * POST /player/play outcome. `ok` (200) and `conflict` (409) carry what the
+ * server says is current: after a 200, the track it made current; after a
+ * 409, what it was already playing (nothing changed).
+ */
+export type PlayResult =
+  | { readonly status: 'ok' | 'conflict'; readonly currentTrackId: number | null; readonly positionMs: number | null }
+  | { readonly status: 'failed'; readonly message: string };
+
+export const RESUME_FAILED_MESSAGE = 'Could not resume on the server';
+export const RESUME_CONFLICT_MESSAGE = "The server can't play this track right now. Still playing on the phone.";
+/** A 200 whose position differs by more than this from what we sent isn't our handback. */
+export const POSITION_TOLERANCE_MS = 1_000;
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
+const intOrNull = (v: unknown): number | null => (Number.isInteger(v) ? (v as number) : null);
+
+/** 200 body is flat; the 409 body nests the same fields under `detail`. */
+const currentFields = (body: unknown): { currentTrackId: number | null; positionMs: number | null } => {
+  const flat = isRecord(body) && isRecord(body.detail) ? body.detail : body;
+  if (!isRecord(flat)) return { currentTrackId: null, positionMs: null };
+  return { currentTrackId: intOrNull(flat.current_track_id), positionMs: intOrNull(flat.position_ms) };
+};
+
+/** POST /player/play HTTP status + parsed JSON body (null if none) -> outcome. */
+export const parsePlayResponse = (status: number, body: unknown): PlayResult => {
+  if (status >= 200 && status < 300) return { status: 'ok', ...currentFields(body) };
+  if (status === 409) return { status: 'conflict', ...currentFields(body) };
+  return { status: 'failed', message: `POST /player/play: HTTP ${status}` };
+};
 
 export interface ControllerDeps {
   readonly driver: LocalDriverDeps;
@@ -28,10 +65,16 @@ export interface ControllerDeps {
   readonly prepared: PreparedPlaylistsPort;
   /** Media id of RNTP's active item. */
   readonly activeMediaId: () => string | null;
-  /** POST /player/play; resolves true on 2xx. Never rejects. */
-  readonly postPlay: (body: PlayRequestBody) => Promise<boolean>;
+  /** POST /player/play. Never rejects. */
+  readonly postPlay: (body: PlayRequestBody) => Promise<PlayResult>;
   /** The server driver should treat `trackId` as already loaded (no restart). */
   readonly markServerLoaded: (trackId: number) => void;
+  /**
+   * Best effort: the server accepted a handback we then abandoned (the user
+   * skipped meanwhile, or it made another track current). Pause it so it
+   * doesn't log a phantom play on this device. Never rejects.
+   */
+  readonly cancelServerPlay: () => Promise<void>;
 }
 
 const generationOf = (deps: ControllerDeps): number => deps.driver.store.getState().ownership.generation;
@@ -64,10 +107,11 @@ export async function maybeTakeOver(deps: ControllerDeps): Promise<boolean> {
   return taken;
 }
 
-/** Watch reachability; returns the unsubscribe. */
+/** Watch reachability; returns the unsubscribe. Coming back retries undelivered plays. */
 export function watchConnectivity(deps: ControllerDeps): () => void {
   return deps.connectivity.subscribe((reachable) => {
     if (!reachable) void maybeTakeOver(deps);
+    else void deliverPlays(deps.driver);
   });
 }
 
@@ -121,25 +165,55 @@ const adoptServerState = (deps: ControllerDeps, h: Handback, context: PlayContex
   });
 };
 
+const handbackBody = (deps: ControllerDeps, h: Handback, context: PlayContext): PlayRequestBody => {
+  const device = deps.server.getState().thisDeviceId;
+  const previous = h.takeover
+    ? { previousPlayEndedAtUtc: h.takeover.endedAtUtc, previousPlayPositionMs: h.takeover.positionMs }
+    : {};
+  return {
+    trackId: h.track.id, context, targetDeviceId: device, sourceDeviceId: device, startPositionMs: h.positionMs,
+    requireExactTrack: true, ...previous,
+  };
+};
+
+/** The server made exactly our track current, at our position. */
+export const acceptedExactly = (result: PlayResult, body: PlayRequestBody): boolean =>
+  result.status === 'ok' && result.currentTrackId === body.trackId &&
+  result.positionMs !== null && Math.abs(result.positionMs - body.startPositionMs) <= POSITION_TOLERANCE_MS;
+
+const canResume = (deps: ControllerDeps): boolean =>
+  ownershipOf(deps).owner === 'local' && deps.connectivity.isApiReachable() && deps.connectivity.isRemoteControlReady();
+
+/** Local transport moved during the POST: local keeps playing; undo a server-side adopt. */
+const abandon = (deps: ControllerDeps, result: PlayResult): false => {
+  if (result.status === 'ok') void deps.cancelServerPlay();
+  return false;
+};
+
+/** The server refused, failed, or adopted something else: stay local and say so. */
+const stayLocal = (deps: ControllerDeps, result: PlayResult): false => {
+  if (result.status === 'ok') void deps.cancelServerPlay();
+  const error = result.status === 'failed' ? RESUME_FAILED_MESSAGE : RESUME_CONFLICT_MESSAGE;
+  deps.driver.store.setState({ error });
+  return false;
+};
+
 /**
- * (c) "Resume on server": POST /player/play with the current track,
- * context and position, targeting this device; switch owner only on
- * success and only if nothing changed meanwhile.
+ * (c) "Resume on server": POST /player/play with the exact current track,
+ * context and position (plus when the taken-over server play ended),
+ * targeting this device. Ownership moves only if local transport didn't move
+ * while the POST was out (fence: generation, queue slot, native item) and the
+ * response names our track at our position. Otherwise local keeps playing.
  */
 export async function resumeOnServer(deps: ControllerDeps): Promise<boolean> {
-  const handback = handbackSnapshot(deps.driver);
-  if (!handback || ownershipOf(deps).owner !== 'local') return false;
-  const generation = generationOf(deps);
+  const handback = canResume(deps) ? handbackSnapshot(deps.driver) : null;
+  if (!handback) return false;
   const { queue } = deps.driver.store.getState();
   const context = handbackContext(handback, queue.tracks.slice(queue.index).map((t) => t.id));
-  const s = deps.server.getState();
-  const body = { trackId: handback.track.id, context, targetDeviceId: s.thisDeviceId, sourceDeviceId: s.thisDeviceId, startPositionMs: handback.positionMs };
-  const ok = await deps.postPlay(body);
-  if (!ok) {
-    applyIfCurrent(() => ownershipOf(deps), generation, () => deps.driver.store.setState({ error: 'Could not resume on the server' }));
-    return false;
-  }
-  if (generationOf(deps) !== generation) return false; // user started something else meanwhile
+  const body = handbackBody(deps, handback, context);
+  const result = await deps.postPlay(body);
+  if (!fenceHolds(deps.driver, handback.fence)) return abandon(deps, result);
+  if (!acceptedExactly(result, body)) return stayLocal(deps, result);
   adoptServerState(deps, handback, context);
   deps.markServerLoaded(handback.track.id);
   await releaseToServer(deps.driver);

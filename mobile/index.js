@@ -27,8 +27,21 @@ if (typeof crypto !== 'undefined' && !crypto.randomUUID) {
   };
 }
 
+import { AppRegistry } from 'react-native';
 import TrackPlayer from '@rntp/player';
-import 'expo-router/entry';
+
+// Headless-safe entry (RNTP autoStartJs): a headless boot by the playback
+// service runs this file with no Activity, so nothing here may load the app
+// tree. 'main' is registered as a stub; only when Android actually runs it
+// (an Activity mounted the root view) do we load expo-router, which
+// re-registers 'main' with the real root, and hand over to that runnable.
+const lazyMain = (appParameters, displayMode) => {
+  require('expo-router/entry');
+  const real = AppRegistry.getRunnable('main');
+  if (real === lazyMain) throw new Error("index.js: expo-router/entry did not register the 'main' component");
+  real(appParameters, displayMode);
+};
+AppRegistry.registerRunnable('main', lazyMain);
 
 TrackPlayer.registerBackgroundEventHandler(() => require('./services/playback'));
 // Process-scoped: also runs on a headless start, so lockscreen/headset

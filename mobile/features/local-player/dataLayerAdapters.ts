@@ -4,8 +4,8 @@
  */
 import type { StoreApi } from 'zustand';
 import type { Track } from '@music-minion/shared';
-import type { ConnectivityPort, EnqueueCommand, PreparedPlaylist, PreparedPlaylistsPort } from './seams';
-import { isApiReachable } from '../offline/connectivity/connectivity';
+import type { ConnectivityPort, EnqueueCommand, EnqueueOpts, PreparedPlaylist, PreparedPlaylistsPort } from './seams';
+import { isApiReachable, isRemoteControlReady } from '../offline/connectivity/connectivity';
 import type { ConnectivityStore } from '../offline/connectivity/connectivityStore';
 import { playlistFile } from '../offline/snapshots/snapshots';
 import type { PlaylistSnapshot, SnapshotTrack } from '../offline/snapshots/snapshots';
@@ -14,6 +14,7 @@ export function connectivityPort(store: StoreApi<ConnectivityStore>): Connectivi
   const current = (): boolean => isApiReachable(store.getState());
   return {
     isApiReachable: current,
+    isRemoteControlReady: () => isRemoteControlReady(store.getState()),
     subscribe: (listener) => {
       let previous = current();
       return store.subscribe((state) => {
@@ -49,7 +50,7 @@ export function preparedPlaylistsPort(readFile: (name: string) => Promise<unknow
 }
 
 export const outboxEnqueue = (
-  enqueue: (kind: string, payload: unknown, entityKeys: readonly string[]) => Promise<unknown>,
-): EnqueueCommand => async (kind, payload, entityKeys) => {
-  await enqueue(kind, payload, entityKeys);
+  enqueue: (kind: string, payload: unknown, entityKeys: readonly string[], opts?: EnqueueOpts) => Promise<unknown>,
+): EnqueueCommand => async (kind, payload, entityKeys, opts) => {
+  await enqueue(kind, payload, entityKeys, opts);
 };

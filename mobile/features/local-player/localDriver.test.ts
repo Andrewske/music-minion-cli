@@ -2,12 +2,12 @@ import { describe, expect, it, vi } from 'vitest';
 import type { BackgroundEvent } from '@rntp/player';
 import {
   MAX_CONSECUTIVE_ERRORS, handleLocalEvent, localNext, localPrev, restoreLocal, startLocal, takeOver,
-  persistPosition, releaseToServer,
+  deliverPlays, persistPosition, releaseToServer,
 } from './localDriver';
 import { createHarness, deliverAll, track, tracks } from './testHarness';
 import type { Harness } from './testHarness';
 import { parseItemId } from './mediaIds';
-import { ACTIVE_PLAY_FILE } from './persistence';
+import { ACTIVE_PLAY_FILE, parseCheckpoint } from './persistence';
 
 vi.mock('@rntp/player', async () => (await import('./testHarness')).RNTP_MOCK);
 
@@ -46,7 +46,7 @@ describe('native transitions', () => {
     expect(nativeTrackIds(h)).toEqual([2, 3, 4]);
     expect(h.enqueue).toHaveBeenCalledTimes(1);
     expect(h.enqueue.mock.calls[0]?.[0]).toBe('play.record');
-    expect(h.enqueue.mock.calls[0]?.[2]).toEqual(['play']);
+    expect(h.enqueue.mock.calls[0]?.[2]).toEqual(['play:play-1']);
     expect(payloads(h)[0]).toMatchObject({ trackId: 1, endReason: 'completed', listenedMs: 180_000, sourceType: 'local_file', playlistId: 9 });
   });
 
@@ -229,9 +229,10 @@ describe('persistence round trip', () => {
 
     const relaunched = createHarness({ files: h.files });
     await restoreLocal(relaunched.deps);
+    await deliverPlays(relaunched.deps);
     expect(relaunched.enqueue).toHaveBeenCalledTimes(1);
     expect(relaunched.enqueue.mock.calls[0]?.[1]).toMatchObject({ trackId: 1, endReason: 'interrupted', listenedMs: 50_000 });
-    expect(relaunched.files.data.has(ACTIVE_PLAY_FILE)).toBe(false);
+    expect(parseCheckpoint(relaunched.files.data.get(ACTIVE_PLAY_FILE) ?? null)).toMatchObject({ active: null, completed: [] });
   });
 
   it('a server-owned last session restores nothing', async () => {

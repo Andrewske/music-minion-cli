@@ -20,9 +20,15 @@ vi.mock('@rntp/player', () => ({
 
 const localOwns = { value: false };
 const handleLocalPlaybackEvent = vi.fn(async () => undefined);
+const restore = { done: Promise.resolve() };
 vi.mock('../stores/localPlayer', () => ({
   localOwnsPlayback: () => localOwns.value,
   handleLocalPlaybackEvent,
+  // Same contract as createOwnerRouter: wait for the restore, then route.
+  routeByOwner: async <T>(local: () => Promise<T>, server: () => Promise<T>): Promise<T> => {
+    await restore.done;
+    return localOwns.value ? local() : server();
+  },
 }));
 
 vi.mock('../stores/playerStore', () => ({
@@ -185,6 +191,21 @@ describe('handlePlaybackEvent ownership routing', () => {
     const { handlePlaybackEvent } = await import('./playbackEvents');
     localOwns.value = true;
     await handlePlaybackEvent({ type: 'state', state: 'ended' } as never);
+    expect(handleLocalPlaybackEvent).toHaveBeenCalledTimes(1);
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it('cold start: an Ended delivered before the restore finishes waits and reaches the persisted (local) owner', async () => {
+    const { handlePlaybackEvent } = await import('./playbackEvents');
+    let finishRestore = (): void => undefined;
+    restore.done = new Promise<void>((r) => { finishRestore = r; });
+    const handled = handlePlaybackEvent({ type: 'state', state: 'ended' } as never);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(next).not.toHaveBeenCalled(); // in-memory owner is still the default 'server'
+    localOwns.value = true; // restore applied the persisted owner
+    finishRestore();
+    await handled;
+    restore.done = Promise.resolve();
     expect(handleLocalPlaybackEvent).toHaveBeenCalledTimes(1);
     expect(next).not.toHaveBeenCalled();
   });

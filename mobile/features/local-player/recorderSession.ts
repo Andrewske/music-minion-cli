@@ -7,78 +7,110 @@
  * started. The item playing at takeover was started by the server, so it is
  * tracked as `itemId` with nothing active and never recorded here.
  */
-import { reducePlayerEvent, takeCompleted, INITIAL_RECORDER } from '../offline/play-recorder/playRecorder';
-import type { EndReason, PlayContext, PlayerEvent, PlayRecord, RecorderState } from '../offline/play-recorder/playRecorder';
+import { reducePlayerEvent, INITIAL_RECORDER } from '../offline/play-recorder/playRecorder';
+import type {
+  ActivePlay, EndReason, PlayContext, PlayerEvent, PlayRecord, RecorderState, Stamp,
+} from '../offline/play-recorder/playRecorder';
 
 export type PlayInfo = Omit<PlayContext, 'id'>;
 
 export interface RecorderSession {
+  /**
+   * `recorder.completed` holds every finished play that has not yet been
+   * appended to the outbox; it is persisted with the active play and only
+   * shrinks once an append resolves (see playDelivery.ts).
+   */
   readonly recorder: RecorderState;
   /** Native media id of the item the session last saw as current. */
   readonly itemId: string | null;
-  /** Current item that hasn't started playing yet (loaded paused). */
+  /** Current item that hasn't confirmed native playback yet (loading, or loaded paused). */
   readonly pending: PlayInfo | null;
 }
 
 export const INITIAL_SESSION: RecorderSession = { recorder: INITIAL_RECORDER, itemId: null, pending: null };
 
-const reduce = (s: RecorderSession, event: PlayerEvent): RecorderSession => ({
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+type EventBody = DistributiveOmit<PlayerEvent, 'at' | 'mono'>;
+
+const reduce = (s: RecorderSession, stamp: Stamp, body: EventBody): RecorderSession => ({
   ...s,
-  recorder: reducePlayerEvent(s.recorder, event),
+  recorder: reducePlayerEvent(s.recorder, { ...stamp, ...body } as PlayerEvent),
 });
 
-const endActive = (s: RecorderSession, at: number, reason: EndReason): RecorderSession =>
-  s.recorder.active ? reduce(s, { type: 'ended', at, reason }) : s;
+const endActive = (s: RecorderSession, stamp: Stamp, reason: EndReason): RecorderSession =>
+  s.recorder.active ? reduce(s, stamp, { type: 'ended', reason }) : s;
 
-const startPlay = (s: RecorderSession, info: PlayInfo, at: number, id: string): RecorderSession =>
-  reduce({ ...s, pending: null }, { type: 'started', at, id, ...info });
+const startPlay = (s: RecorderSession, info: PlayInfo, stamp: Stamp, id: string): RecorderSession =>
+  reduce({ ...s, pending: null }, stamp, { type: 'started', id, ...info });
 
 export interface ItemObservation {
   readonly itemId: string;
   readonly info: PlayInfo;
 }
 
+export interface ObserveContext {
+  readonly stamp: Stamp;
+  readonly reason: EndReason;
+  /** The native player confirmed it is playing THIS item right now. */
+  readonly playing: boolean;
+  readonly newId: () => string;
+}
+
 /** The native current item changed (or was loaded). Same item = no-op. */
-export const observeItem = (
-  s: RecorderSession,
-  item: ItemObservation,
-  ctx: { at: number; reason: EndReason; playing: boolean; newId: () => string },
-): RecorderSession => {
+export const observeItem = (s: RecorderSession, item: ItemObservation, ctx: ObserveContext): RecorderSession => {
   if (item.itemId === s.itemId) return s;
-  const ended = { ...endActive(s, ctx.at, ctx.reason), itemId: item.itemId };
-  return ctx.playing ? startPlay(ended, item.info, ctx.at, ctx.newId()) : { ...ended, pending: item.info };
+  const ended = { ...endActive(s, ctx.stamp, ctx.reason), itemId: item.itemId };
+  return ctx.playing ? startPlay(ended, item.info, ctx.stamp, ctx.newId()) : { ...ended, pending: item.info };
 };
 
 /** Repeat-one loop: the same item finished and started again. */
-export const observeRepeat = (s: RecorderSession, info: PlayInfo, at: number, newId: () => string): RecorderSession =>
-  startPlay(endActive(s, at, 'completed'), info, at, newId());
+export const observeRepeat = (s: RecorderSession, info: PlayInfo, stamp: Stamp, newId: () => string): RecorderSession =>
+  startPlay(endActive(s, stamp, 'completed'), info, stamp, newId());
 
 /** Adopt an item without recording it (server-started play at takeover). */
-export const adoptItem = (s: RecorderSession, itemId: string | null, at: number): RecorderSession => ({
-  ...endActive(s, at, 'stop'),
+export const adoptItem = (s: RecorderSession, itemId: string | null, stamp: Stamp): RecorderSession => ({
+  ...endActive(s, stamp, 'stop'),
   itemId,
   pending: null,
 });
 
-export const observePlaying = (s: RecorderSession, playing: boolean, at: number, newId: () => string): RecorderSession => {
-  if (playing && s.pending) return startPlay(s, s.pending, at, newId());
+/**
+ * Native isPlaying changed. `itemId` is the native active item at that moment:
+ * a pending play starts only when the native player plays the item the
+ * session is tracking (not an older or newer one whose transition JS hasn't
+ * processed yet), so load and buffering time before the first frame never accrue.
+ */
+export const observePlaying = (
+  s: RecorderSession, playing: boolean, itemId: string | null, stamp: Stamp, newId: () => string,
+): RecorderSession => {
+  if (playing && s.pending) return itemId === s.itemId ? startPlay(s, s.pending, stamp, newId()) : s;
   if (!s.recorder.active) return s;
-  return reduce(s, { type: playing ? 'resumed' : 'paused', at });
+  return reduce(s, stamp, { type: playing ? 'resumed' : 'paused' });
 };
 
-export const observePosition = (s: RecorderSession, kind: 'seeked' | 'checkpoint', at: number, positionMs: number): RecorderSession =>
-  s.recorder.active ? reduce(s, { type: kind, at, positionMs }) : s;
+export const observePosition = (s: RecorderSession, kind: 'seeked' | 'checkpoint', stamp: Stamp, positionMs: number): RecorderSession =>
+  s.recorder.active ? reduce(s, stamp, { type: kind, positionMs }) : s;
 
 /** Playback stopped for good (queue end, handback): close the play. */
-export const observeStop = (s: RecorderSession, at: number, reason: EndReason): RecorderSession => ({
-  ...endActive(s, at, reason),
+export const observeStop = (s: RecorderSession, stamp: Stamp, reason: EndReason): RecorderSession => ({
+  ...endActive(s, stamp, reason),
   itemId: null,
   pending: null,
 });
 
-export const drainRecords = (s: RecorderSession): { session: RecorderSession; records: readonly PlayRecord[] } => {
-  const { state, records } = takeCompleted(s.recorder);
-  return { session: { ...s, recorder: state }, records };
+/** The outbox holds `id` now: forget it. */
+export const dropDelivered = (s: RecorderSession, id: string): RecorderSession => ({
+  ...s,
+  recorder: { ...s.recorder, completed: s.recorder.completed.filter((r) => r.id !== id) },
+});
+
+/** Merge plays restored from the checkpoint (by id; restored first). */
+export const withRestored = (
+  s: RecorderSession, restored: readonly PlayRecord[], active: ActivePlay | null, itemId: string | null,
+): RecorderSession => {
+  const known = new Set(restored.map((r) => r.id));
+  const completed = [...restored, ...s.recorder.completed.filter((r) => !known.has(r.id))];
+  return { ...s, itemId, pending: null, recorder: { active, completed } };
 };
 
 /** `play.record` payload (PR #136); the outbox entry id is the receipt key. */

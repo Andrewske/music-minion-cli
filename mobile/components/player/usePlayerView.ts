@@ -5,6 +5,8 @@
 import { useMemo, useSyncExternalStore } from 'react';
 import { usePlayerStore } from '../../stores/playerStore';
 import { connectivity, localTransport, useLocalPlayerStore } from '../../stores/localPlayer';
+import { useConnectivityStore } from '../../stores/offlineStores';
+import { isRemoteControlReady } from '../../features/offline/connectivity/connectivity';
 import { pickTransport, serverTransport } from '../../features/local-player/facade';
 import type { TransportActions, ViewField } from '../../features/local-player/facade';
 import type { PlaybackOwner } from '../../features/local-player/ownership';
@@ -29,4 +31,9 @@ export function useTransport(): TransportActions {
 
 export function useApiReachable(): boolean {
   return useSyncExternalStore(connectivity.subscribe, connectivity.isApiReachable);
+}
+
+/** Decision 4 `remoteControlReady` (sync WebSocket connected). */
+export function useRemoteControlReady(): boolean {
+  return useConnectivityStore((s) => isRemoteControlReady(s));
 }
