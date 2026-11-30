@@ -219,6 +219,7 @@ async def test_handback_caps_by_position_and_never_ends_before_start() -> None:
         new_track,
         previousPlayEndedAtUtc=took_over.isoformat().replace("+00:00", "Z"),
         previousPlayPositionMs=45_000,
+        previousPlayHistoryId=open_id,
     )
 
     result, _, _ = await _call_play(request, state, [new_track])
@@ -248,7 +249,11 @@ async def test_handback_end_time_is_kept_when_after_start() -> None:
         track_started_at=took_over.timestamp() - 120,
         is_playing=True,
     )
-    request = _play_request(new_track, previousPlayEndedAtUtc=took_over.isoformat())
+    request = _play_request(
+        new_track,
+        previousPlayEndedAtUtc=took_over.isoformat(),
+        previousPlayHistoryId=open_id,
+    )
 
     await _call_play(request, state, [new_track])
 

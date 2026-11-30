@@ -128,11 +128,10 @@ describe('native transitions', () => {
 });
 
 describe('local file errors', () => {
-  const error = { type: 'event.playback-error', code: 'source', message: 'x' } as unknown as BackgroundEvent;
 
   it('offline: skips to the next track and drops the file from the index', async () => {
     const h = await started();
-    await handleLocalEvent(h.deps, error);
+    h.rntp.fail();
     await deliver(h);
     expect(h.deps.dropLocalFile).toHaveBeenCalledWith('2026/t1.mp3');
     expect(state(h).queue.index).toBe(1);
@@ -142,10 +141,11 @@ describe('local file errors', () => {
   it('API reachable: retries once via the stream URL, then skips', async () => {
     const h = await started();
     h.reachable.value = true;
-    await handleLocalEvent(h.deps, error);
+    h.rntp.fail();
+    await deliver(h);
     expect(h.rntp.queue[0]?.url).toBe('http://pi/tracks/1/stream');
     expect(state(h).queue.index).toBe(0);
-    await handleLocalEvent(h.deps, error);
+    h.rntp.fail();
     await deliver(h);
     expect(state(h).queue.index).toBe(1);
   });
@@ -153,7 +153,7 @@ describe('local file errors', () => {
   it('stops after repeated failures instead of walking the whole queue', async () => {
     const h = await started([1, 2, 3, 4, 5, 6, 7, 8]);
     for (let i = 0; i < MAX_CONSECUTIVE_ERRORS; i++) {
-      await handleLocalEvent(h.deps, error);
+      h.rntp.fail();
       await deliver(h);
     }
     expect(state(h).error).not.toBeNull();
@@ -223,7 +223,7 @@ describe('persistence round trip', () => {
   it('closes the play that was active at process death at its last checkpoint', async () => {
     const h = await started();
     h.clock.now += 50_000;
-    await handleLocalEvent(h.deps, { type: 'event.playback-progress-updated', position: 50 } as unknown as BackgroundEvent);
+    await handleLocalEvent(h.deps, { type: 'event.playback-progress-updated', mediaId: 'L|1|0|1', position: 50 } as unknown as BackgroundEvent);
     expect(h.files.data.has(ACTIVE_PLAY_FILE)).toBe(true);
     h.clock.now += 999_999; // time after the checkpoint is unknown
 

@@ -55,6 +55,8 @@ export interface SyncStatePayload {
   queueLength?: number;
   /** Monotonic per-broadcast sequence; late/stale broadcasts are dropped. */
   stateSeq?: number;
+  /** radio_history id of the server's open play (null when none). */
+  currentHistoryId?: number | null;
   // pruned_track_id is a broadcast-only snake_case hint (wire format), not part of the camelCase state.
   pruned_track_id?: number | null;
 }
@@ -73,6 +75,11 @@ export interface PlayerState {
   queueVersion: number;
   /** Last applied broadcast stateSeq — older (late) broadcasts are dropped. */
   lastStateSeq: number;
+  /**
+   * The server's open radio_history row, as last broadcast. Read-only mirror:
+   * the phone records it at takeover so its handback closes exactly that row.
+   */
+  currentHistoryId: number | null;
   queueIndex: number;
   trackStartedAt: number | null;
   positionMs: number;
@@ -226,6 +233,7 @@ export const createPlayerStore = (deps: PlatformDeps) => {
     queue: [],
     queueVersion: 0,
     lastStateSeq: 0,
+    currentHistoryId: null,
     queueIndex: 0,
     trackStartedAt: null,
     positionMs: 0,
@@ -659,6 +667,10 @@ export const createPlayerStore = (deps: PlatformDeps) => {
       // already agrees with the optimistic state, so rolling back would lie).
       if (state.stateSeq != null) {
         set({ lastStateSeq: state.stateSeq });
+      }
+      // Before echo suppression: a same-track broadcast can still open a new row.
+      if (state.currentHistoryId !== undefined) {
+        set({ currentHistoryId: state.currentHistoryId });
       }
 
       // First broadcast after a local advance ends the pending window, even

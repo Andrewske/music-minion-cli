@@ -115,6 +115,8 @@ export const withRestored = (
 
 /** `play.record` payload (PR #136); the outbox entry id is the receipt key. */
 export interface PlayRecordPayload {
+  /** The play id: the server imports each play once, forever (radio_history.client_play_id). */
+  readonly playId: string;
   readonly trackId: number;
   readonly startedAtUtc: string;
   readonly endedAtUtc: string;
@@ -125,6 +127,7 @@ export interface PlayRecordPayload {
 }
 
 export const toPayload = (r: PlayRecord): PlayRecordPayload => ({
+  playId: r.id,
   trackId: r.trackId,
   startedAtUtc: r.startedAtUtc,
   endedAtUtc: r.endedAtUtc,

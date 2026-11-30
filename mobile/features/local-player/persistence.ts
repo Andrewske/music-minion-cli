@@ -23,6 +23,8 @@ export const ACTIVE_PLAY_FILE = 'active-play.json';
 export interface TakeoverMark {
   readonly endedAtUtc: string;
   readonly positionMs: number;
+  /** radio_history id of that play; the server closes it only while it is still the open row. */
+  readonly historyId: number | null;
 }
 
 export interface PersistedPlayer {
@@ -32,6 +34,8 @@ export interface PersistedPlayer {
   readonly queue: LocalQueue;
   readonly context: PlayContext | null;
   readonly takeover: TakeoverMark | null;
+  /** Server the queue's track ids belong to (null: none known when it was built). */
+  readonly serverId: string | null;
 }
 
 export interface PersistedPosition {
@@ -54,12 +58,12 @@ const parseJson = (text: string | null): unknown => {
 
 export const serializePlayer = (p: PersistedPlayer): string => JSON.stringify({
   version: 1, owner: p.owner, generation: p.generation, queue: toPersisted(p.queue), tracks: p.queue.tracks,
-  context: p.context, takeover: p.takeover,
+  context: p.context, takeover: p.takeover, serverId: p.serverId,
 });
 
 const parseTakeover = (raw: unknown): TakeoverMark | null =>
   isRecord(raw) && typeof raw.endedAtUtc === 'string' && Number.isInteger(raw.positionMs)
-    ? { endedAtUtc: raw.endedAtUtc, positionMs: raw.positionMs as number }
+    ? { endedAtUtc: raw.endedAtUtc, positionMs: raw.positionMs as number, historyId: Number.isInteger(raw.historyId) ? (raw.historyId as number) : null }
     : null;
 
 const isTrack = (v: unknown): v is Track => isRecord(v) && Number.isInteger(v.id) && typeof v.title === 'string';
@@ -73,7 +77,8 @@ export const parsePlayer = (text: string | null): PersistedPlayer | null => {
   const owner: PlaybackOwner = raw.owner === 'local' ? 'local' : 'server';
   const context = isRecord(raw.context) ? (raw.context as unknown as PlayContext) : null;
   const generation = Number.isInteger(raw.generation) ? (raw.generation as number) : 0;
-  return { owner, generation, queue, context, takeover: parseTakeover(raw.takeover) };
+  const serverId = typeof raw.serverId === 'string' ? raw.serverId : null;
+  return { owner, generation, queue, context, takeover: parseTakeover(raw.takeover), serverId };
 };
 
 export const serializePosition = (p: PersistedPosition): string => JSON.stringify({ version: 1, ...p });
@@ -113,13 +118,17 @@ const END_REASONS: ReadonlySet<unknown> = new Set<EndReason>(['completed', 'skip
 const hasKeys = (raw: unknown, keys: readonly string[]): raw is Record<string, unknown> =>
   isRecord(raw) && keys.every((k) => k in raw);
 
-/** v1 files (before the monotonic clock) used the wall clock for accruedUntil. */
+/**
+ * v1 files (before the monotonic clock) used the wall clock for accruedUntil;
+ * files before elapsedMs fall back to the wall span (lastSeenAt - startedAt).
+ */
 const parseActive = (raw: unknown): ActivePlay | null => {
   if (!hasKeys(raw, ACTIVE_KEYS)) return null;
-  const lastSeenAt = typeof raw.lastSeenAt === 'number' ? raw.lastSeenAt : raw.accruedUntil;
+  const lastSeenAt = (typeof raw.lastSeenAt === 'number' ? raw.lastSeenAt : raw.accruedUntil) as number;
   const serverId = typeof raw.serverId === 'string' ? raw.serverId : null;
   const playlistId = Number.isInteger(raw.playlistId) ? raw.playlistId : null;
-  return { ...(raw as unknown as ActivePlay), lastSeenAt: lastSeenAt as number, serverId, playlistId: playlistId as number | null };
+  const elapsedMs = typeof raw.elapsedMs === 'number' ? raw.elapsedMs : Math.max(0, lastSeenAt - (raw.startedAt as number));
+  return { ...(raw as unknown as ActivePlay), lastSeenAt, elapsedMs, serverId, playlistId: playlistId as number | null };
 };
 
 const parseRecord = (raw: unknown): PlayRecord | null => {

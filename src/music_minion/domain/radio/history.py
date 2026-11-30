@@ -71,7 +71,7 @@ def _get_last_play(conn, track_id: int) -> Optional[tuple[int, datetime]]:
         ORDER BY started_at DESC, id DESC
         LIMIT 1
         """,
-        (track_id,)
+        (track_id,),
     )
     row = cursor.fetchone()
     if row is None:
@@ -115,7 +115,7 @@ def start_play(
             INSERT INTO radio_history (track_id, source_type, started_at)
             VALUES (?, ?, datetime('now'))
             """,
-            (track_id, source_type)
+            (track_id, source_type),
         )
         conn.commit()
         return cursor.lastrowid
@@ -169,20 +169,29 @@ def import_play(
     listened_ms: int,
     reason: str,
     source_type: str,
+    client_play_id: str | None = None,
 ) -> int:
     """Insert one completed play with explicit times. Returns the history id.
 
     For plays recorded elsewhere (the phone offline). Unlike start_play/end_play
-    it skips the 15-minute dedup (the caller dedups by command id) and does not
-    commit: it runs inside the caller's transaction. The row is flagged
-    `imported`, so live start_play()/end_play() never reuse or rewrite it.
+    it skips the 15-minute dedup and does not commit: it runs inside the
+    caller's transaction. The row is flagged `imported`, so live
+    start_play()/end_play() never reuse or rewrite it. With `client_play_id`
+    (the phone's play id, unique) a play already imported returns its
+    existing row instead of a second one.
     """
+    if client_play_id is not None:
+        existing = conn.execute(
+            "SELECT id FROM radio_history WHERE client_play_id = ?", (client_play_id,)
+        ).fetchone()
+        if existing is not None:
+            return int(existing[0])
     cursor = conn.execute(
         """
         INSERT INTO radio_history
             (track_id, source_type, started_at, ended_at, position_ms, end_reason,
-             imported)
-        VALUES (?, ?, ?, ?, ?, ?, 1)
+             imported, client_play_id)
+        VALUES (?, ?, ?, ?, ?, ?, 1, ?)
         """,
         (
             track_id,
@@ -191,6 +200,7 @@ def import_play(
             to_history_timestamp(ended_at),
             listened_ms,
             reason,
+            client_play_id,
         ),
     )
     assert cursor.lastrowid is not None
@@ -313,8 +323,7 @@ def get_history_entries(
             entries.append(entry)
 
         logger.debug(
-            f"Retrieved {len(entries)} history entries "
-            f"(limit={limit}, offset={offset})"
+            f"Retrieved {len(entries)} history entries (limit={limit}, offset={offset})"
         )
         return entries
 
@@ -339,7 +348,7 @@ def get_stats(days: int = 30) -> Stats:
             FROM radio_history
             WHERE DATE(started_at) >= ?
             """,
-            (start_date.isoformat(),)
+            (start_date.isoformat(),),
         )
         row = cursor.fetchone()
         return Stats(
@@ -416,10 +425,7 @@ def get_most_played_tracks(
             )
             stats.append(stat)
 
-        logger.debug(
-            f"Retrieved {len(stats)} top tracks "
-            f"(days={days}, limit={limit})"
-        )
+        logger.debug(f"Retrieved {len(stats)} top tracks (days={days}, limit={limit})")
         return stats
 
 

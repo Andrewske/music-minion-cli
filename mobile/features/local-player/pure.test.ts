@@ -164,7 +164,7 @@ describe('persistence parsing', () => {
   it('round-trips the player file and rejects garbage', () => {
     const p = {
       owner: 'local' as const, generation: 4, queue: queue([1, 2], 1), context: { type: 'playlist' as const, playlist_id: 3 },
-      takeover: { endedAtUtc: '2026-11-30T08:00:00.000Z', positionMs: 42_000 },
+      takeover: { endedAtUtc: '2026-11-30T08:00:00.000Z', positionMs: 42_000, historyId: 314 }, serverId: 'pi-1',
     };
     expect(parsePlayer(serializePlayer(p))).toEqual(p);
     expect(parsePlayer('{"version":1')).toBeNull();

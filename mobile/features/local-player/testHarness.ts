@@ -45,10 +45,15 @@ export interface FakeRntp extends RntpPort {
   calls: string[];
   /** The current item plays out: auto transition, or Ended at the end. */
   finishTrack: () => void;
+  /** The current item fails to load: Media3 goes idle and emits PlaybackError. */
+  fail: () => void;
   getActiveMediaItem: () => MediaItem | null;
 }
 
 const ev = (e: Record<string, unknown>): BackgroundEvent => e as unknown as BackgroundEvent;
+
+/** Media3 C.TIME_UNSET in seconds, as RNTP's getProgress() reports it after startup. */
+const TIME_UNSET_SEC = -9_223_372_036_854_775 / 1000;
 
 export function createFakeRntp(): FakeRntp {
   const f: FakeRntp = {
@@ -68,7 +73,11 @@ export function createFakeRntp(): FakeRntp {
       if (f.active >= to) f.active -= to - from;
       if (f.queue.length === 0) f.state = 'ended';
     },
-    replaceMediaItem: (i, item) => { f.calls.push(`replaceMediaItem(${i})`); f.queue = f.queue.map((q, j) => (j === i ? item : q)); },
+    replaceMediaItem: (i, item) => {
+      f.calls.push(`replaceMediaItem(${i})`);
+      f.queue = f.queue.map((q, j) => (j === i ? item : q));
+      if (i === f.active) load();
+    },
     skipToNext: () => {
       f.calls.push('skipToNext');
       if (f.active + 1 >= f.queue.length) return;
@@ -86,7 +95,8 @@ export function createFakeRntp(): FakeRntp {
     getQueue: () => f.queue,
     getActiveMediaItemIndex: () => (f.queue.length ? f.active : null),
     getActiveMediaItem: () => f.queue[f.active] ?? null,
-    getProgress: () => ({ position: f.positionSec }),
+    // Media3 reports C.TIME_UNSET (huge negative) with nothing loaded.
+    getProgress: () => ({ position: f.positionSec, duration: f.queue.length ? 200 : TIME_UNSET_SEC }),
     isPlaying: () => f.playing,
     finishTrack: () => {
       if (f.active + 1 < f.queue.length) {
@@ -99,6 +109,11 @@ export function createFakeRntp(): FakeRntp {
       f.state = 'ended';
       f.events.push(ev({ type: RNTP_MOCK.Event.PlaybackStateChanged, state: 'ended' }));
       setPlaying(false);
+    },
+    fail: () => {
+      f.state = 'idle';
+      setPlaying(false);
+      f.events.push(ev({ type: RNTP_MOCK.Event.PlaybackError, code: 'source', message: 'load failed' }));
     },
   };
   /** A new item is current: it plays at once, or buffers until ready(). */
@@ -168,6 +183,7 @@ export function createHarness(opts: HarnessOptions = {}): Harness {
     now: () => clock.now + clock.wallSkew,
     monoNow: () => clock.now - 1_000_000 + 3,
     serverId: () => server.id,
+    nativeReady: async () => undefined,
     newId: () => `${opts.idPrefix ?? 'play'}-${++id}`,
     rng: () => 0,
   };
@@ -181,4 +197,30 @@ export async function deliverAll(rntp: FakeRntp, handle: (e: BackgroundEvent) =>
     rntp.events = rest;
     if (event) await handle(event);
   }
+}
+
+export interface ConnectingRntp extends RntpPort {
+  readonly inner: FakeRntp;
+  /** The Android controller finished connecting: getters read the service. */
+  connect: () => void;
+}
+
+/**
+ * RNTP on Android during controller startup: every getter returns its
+ * default (empty queue, idle, not playing, zero progress) until connect(),
+ * even though the playback service may already be playing. Writes go through.
+ */
+export function createConnectingRntp(inner: FakeRntp = createFakeRntp()): ConnectingRntp {
+  let connected = false;
+  const live = (): boolean => connected;
+  return {
+    ...inner,
+    inner,
+    connect: () => { connected = true; },
+    getQueue: () => (live() ? inner.getQueue() : []),
+    getActiveMediaItemIndex: () => (live() ? inner.getActiveMediaItemIndex() : null),
+    getProgress: () => (live() ? inner.getProgress() : { position: 0, duration: 0 }),
+    getPlaybackState: () => (live() ? inner.getPlaybackState() : ('idle' as ReturnType<RntpPort['getPlaybackState']>)),
+    isPlaying: () => (live() ? inner.isPlaying() : false),
+  };
 }

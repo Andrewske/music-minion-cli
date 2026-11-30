@@ -18,6 +18,8 @@ import {
 } from '../features/local-player/controller';
 import type { ControllerDeps, OrganizerPlayInput, PlayRequestBody, PlayResult } from '../features/local-player/controller';
 import { createOwnerRouter } from '../features/local-player/ownerRouter';
+import { createLocalInit } from '../features/local-player/localInit';
+import { waitForNativeReady } from '../features/local-player/nativeReady';
 import type { TransportActions } from '../features/local-player/facade';
 import { connectivityPort, outboxEnqueue, preparedPlaylistsPort } from '../features/local-player/dataLayerAdapters';
 import { enqueueCommand, readPreparedFile, useConnectivityStore } from './offlineStores';
@@ -58,9 +60,10 @@ export const localDeps: LocalDriverDeps = {
   files: expoFileStore,
   now: () => Date.now(),
   monoNow: () => performance.now(),
-  // Persisted, so a headless runtime has it once the connectivity store hydrated;
-  // a play started before that is delivered later under the then-known id.
+  // Persisted; initLocalPlayer hydrates it before restore (headless runtimes too).
+  // Plays are stamped with the queue's own server id, set from this when it was built.
   serverId: () => useConnectivityStore.getState().knownServerId,
+  nativeReady: async () => { await waitForNativeReady(TrackPlayer); },
   newId: () => crypto.randomUUID(),
   rng: Math.random,
 };
@@ -80,10 +83,17 @@ async function postPlay(body: PlayRequestBody): Promise<PlayResult> {
   }
 }
 
-/** Pause what the server thinks this device plays; the server driver ignores it while local owns RNTP. */
-async function cancelServerPlay(): Promise<void> {
+/**
+ * Undo an abandoned handback: pause only while `historyId` (the row our POST
+ * opened) is still the server's open play, never whatever plays now.
+ */
+async function cancelServerPlay(historyId: number): Promise<void> {
   try {
-    await usePlayerStore.getState().pause();
+    await fetch(`${getDefaultApiClient().getBaseUrl()}/player/pause`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ifHistoryId: historyId }),
+    });
   } catch {
     // Best effort: the server keeps a phantom segment until the next action.
   }
@@ -107,6 +117,7 @@ export const controllerDeps: ControllerDeps = {
   postPlay,
   markServerLoaded: (trackId) => { serverLoadedOverride = trackId; },
   cancelServerPlay,
+  handback: { current: null },
 };
 
 export const localOwnsPlayback = (): boolean => useLocalPlayerStore.getState().ownership.owner === 'local';
@@ -137,24 +148,23 @@ export const followOrganizerPool = (sessionId: string, pool: readonly Track[]): 
 
 export const resumePlaybackOnServer = (): Promise<boolean> => resumeOnServer(controllerDeps);
 
-let initPromise: Promise<void> | null = null;
-
 /**
- * Cold start: load the local file index first (restored items must resolve
- * to on-device files, not stream URLs), then restore the local queue and
- * start watching reachability. Undelivered plays go to the outbox in the
- * background: a failed append never blocks the restore. Memoized; never rejects.
+ * Cold start (localInit.ts): connectivity prefs (known server id), then the
+ * local file index, then restore and the reachability watch. Undelivered
+ * plays go to the outbox in the background: a failed append never blocks the
+ * restore. Memoized; never rejects.
  */
-export function initLocalPlayer(): Promise<void> {
-  initPromise ??= (async (): Promise<void> => {
-    await useLocalLibraryStore.getState().hydrate().catch(() => undefined);
-    await restoreLocal(localDeps).catch(() => useLocalPlayerStore.setState({ restored: true }));
+export const initLocalPlayer = createLocalInit({
+  hydrateConnectivity: () => useConnectivityStore.getState().hydrate(),
+  hydrateLibrary: () => useLocalLibraryStore.getState().hydrate(),
+  restore: () => restoreLocal(localDeps),
+  onRestoreFailed: () => useLocalPlayerStore.setState({ restored: true }),
+  afterRestore: () => {
     void deliverPlays(localDeps);
     watchConnectivity(controllerDeps);
     if (!isApiReachable()) void maybeTakeOver(controllerDeps);
-  })();
-  return initPromise;
-}
+  },
+});
 
 /**
  * Native events and remote commands go through this: it waits for the

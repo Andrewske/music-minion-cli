@@ -13,6 +13,8 @@ export interface ConnectivityPort {
   isRemoteControlReady: () => boolean;
   /** Called with the new value on every change. Returns an unsubscribe. */
   subscribe: (listener: (reachable: boolean) => void) => () => void;
+  /** Called when the known server identity changes. Returns an unsubscribe. */
+  subscribeServerId: (listener: (serverId: string | null) => void) => () => void;
 }
 
 export interface PreparedPlaylist {

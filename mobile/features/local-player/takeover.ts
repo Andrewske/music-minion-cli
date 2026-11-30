@@ -18,6 +18,8 @@ export interface TakeoverInput {
   readonly shuffle: boolean;
   /** Prepared playlist tracks for `context.playlist_id`, if any. */
   readonly snapshot: readonly Track[] | null;
+  /** The server's open radio_history row at takeover (handback closes exactly it). */
+  readonly serverHistoryId?: number | null;
 }
 
 const anchorIndex = (input: TakeoverInput, trackId: number): number => {

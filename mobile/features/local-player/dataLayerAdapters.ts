@@ -24,6 +24,14 @@ export function connectivityPort(store: StoreApi<ConnectivityStore>): Connectivi
         listener(next);
       });
     },
+    subscribeServerId: (listener) => {
+      let previous = store.getState().knownServerId;
+      return store.subscribe((state) => {
+        if (state.knownServerId === previous) return;
+        previous = state.knownServerId;
+        listener(state.knownServerId);
+      });
+    },
   };
 }
 

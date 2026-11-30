@@ -125,7 +125,27 @@ describe('reducePlayerEvent', () => {
       { type: 'checkpoint', at: at(20) - 3_600_000, mono: t(25).mono, positionMs: 15_000 },
       { type: 'ended', at: at(20) - 3_595_000, mono: t(30).mono, reason: 'completed' },
     ]);
-    expect(state.completed[0]).toMatchObject({ listenedMs: 20_000, endedAtUtc: iso(20) });
+    // endedAt = start + monotonic elapsed (20 s), not the jumped wall clock.
+    expect(state.completed[0]).toMatchObject({ listenedMs: 20_000, endedAtUtc: iso(30) });
+  });
+
+  it('endedAt follows start + monotonic elapsed: a backwards wall jump keeps the span >= listenedMs', () => {
+    const state = run([
+      started(0),
+      // 30 s really pass (monotonic) but the wall clock is set back an hour first.
+      { type: 'ended', at: at(30) - 3_600_000, mono: t(30).mono, reason: 'skip' },
+    ]);
+    const record = state.completed[0];
+    expect(record).toMatchObject({ startedAtUtc: iso(0), endedAtUtc: iso(30), listenedMs: 30_000 });
+    // web/backend/offline/play.py parse_payload: span >= 0 and listenedMs <= span + 2 s
+    // (same payload in web/backend/tests/test_offline_round3.py).
+    const span = Date.parse(record?.endedAtUtc ?? '') - Date.parse(record?.startedAtUtc ?? '');
+    expect(span).toBeGreaterThanOrEqual(record?.listenedMs ?? Infinity);
+  });
+
+  it('paused time counts toward the span but not toward listenedMs', () => {
+    const state = run([started(0), { type: 'paused', ...t(10) }, { type: 'resumed', ...t(40) }, { type: 'ended', ...t(50), reason: 'skip' }]);
+    expect(state.completed[0]).toMatchObject({ endedAtUtc: iso(50), listenedMs: 20_000 });
   });
 
   it('never accrues negative time if the monotonic clock is rebased lower', () => {
@@ -187,6 +207,14 @@ describe('recoverAfterCrash', () => {
       playlistId: 425,
       serverId: 'pi-1',
     });
+  });
+
+  it('a crash recovery after a backwards wall jump still ends at start + elapsed', () => {
+    const persisted = run([
+      started(0),
+      { type: 'checkpoint', at: at(40) - 3_600_000, mono: t(40).mono, positionMs: 40_000 },
+    ]).active;
+    expect(recoverAfterCrash(persisted)).toMatchObject({ endedAtUtc: iso(40), listenedMs: 40_000 });
   });
 
   it('survives a JSON round trip', () => {

@@ -19,7 +19,7 @@ from ..domain.library.models import Track
 
 
 # Database schema version for migrations
-SCHEMA_VERSION = 80  # radio_history.imported (offline plays never reused live)
+SCHEMA_VERSION = 81  # radio_history.client_play_id (phone play import idempotent by play id)
 
 
 # Initial top 50 curated emojis for music reactions
@@ -913,6 +913,23 @@ def _migrate_v80_radio_history_imported(conn) -> None:
         conn.execute(
             "ALTER TABLE radio_history ADD COLUMN imported INTEGER NOT NULL DEFAULT 0"
         )
+
+
+def _migrate_v81_radio_history_client_play_id(conn) -> None:
+    """Phone play id on imported rows; unique, so a play imports at most once.
+
+    Receipts expire after 90 days; this makes `play.record` idempotent forever,
+    so a phone that re-appends an already delivered play never doubles it.
+    """
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(radio_history)")}
+    if not columns:
+        return  # partial test schemas
+    if "client_play_id" not in columns:
+        conn.execute("ALTER TABLE radio_history ADD COLUMN client_play_id TEXT")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_radio_history_client_play_id"
+        " ON radio_history(client_play_id) WHERE client_play_id IS NOT NULL"
+    )
 
 
 def _migrate_v64_track_predictions(conn) -> None:
@@ -3956,6 +3973,14 @@ def migrate_database(conn, current_version: int) -> None:
         conn.execute("RELEASE SAVEPOINT migrate_v80")
         conn.commit()
         logger.info("  ✓ Migration to v80 complete: radio_history.imported")
+
+    if current_version < 81:
+        logger.info("Running migration to v81: radio_history.client_play_id...")
+        conn.execute("SAVEPOINT migrate_v81")
+        _migrate_v81_radio_history_client_play_id(conn)
+        conn.execute("RELEASE SAVEPOINT migrate_v81")
+        conn.commit()
+        logger.info("  ✓ Migration to v81 complete: radio_history.client_play_id")
 
 
 def ensure_schema_not_newer(conn: sqlite3.Connection, db_path: Path) -> None:

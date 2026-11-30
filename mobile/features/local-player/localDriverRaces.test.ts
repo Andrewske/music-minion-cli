@@ -92,7 +92,7 @@ describe('play delivery (plays never lost before the outbox has them)', () => {
   it('a crashed play is moved into the checkpoint and the queue restores even when the append rejects', async () => {
     const h = await started();
     h.clock.now += 50_000;
-    await handleLocalEvent(h.deps, { type: 'event.playback-progress-updated', position: 50 } as unknown as BackgroundEvent);
+    await handleLocalEvent(h.deps, { type: 'event.playback-progress-updated', mediaId: 'L|1|0|1', position: 50 } as unknown as BackgroundEvent);
 
     const relaunched = createHarness({ files: h.files });
     relaunched.enqueue.mockRejectedValue(new Error('headless: no server id'));

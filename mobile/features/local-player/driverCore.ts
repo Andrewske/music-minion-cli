@@ -23,7 +23,7 @@ export interface RntpPort {
   setRepeatMode: (mode: RepeatMode) => void;
   getQueue: () => MediaItem[];
   getActiveMediaItemIndex: () => number | null;
-  getProgress: () => { position: number };
+  getProgress: () => { position: number; duration?: number };
   getPlaybackState: () => PlaybackState;
   isPlaying: () => boolean;
 }
@@ -41,8 +41,10 @@ export interface LocalDriverDeps {
   now: () => number;
   /** Monotonic clock (ms, any origin): listening time only. */
   monoNow: () => number;
-  /** Server identity known right now (stamped on a play when it starts). */
+  /** Server identity known right now; a local queue is stamped with it when built. */
   serverId: () => string | null;
+  /** Resolves once native getters read the connected controller (nativeReady.ts). */
+  nativeReady: () => Promise<void>;
   newId: () => string;
   rng: Rng;
 }
@@ -61,3 +63,7 @@ export const activeIndex = (deps: LocalDriverDeps): number => deps.rntp.getActiv
 /** Media id of the native active item; null with an empty native queue. */
 export const activeId = (deps: LocalDriverDeps): string | null =>
   deps.rntp.getActiveMediaItemIndex() === null ? null : nativeIds(deps)[activeIndex(deps)] ?? null;
+
+/** Count a local transport action (handback fence). */
+export const bumpTransport = (deps: LocalDriverDeps): void =>
+  patchRuntime(deps, { transportSeq: get(deps).runtime.transportSeq + 1 });

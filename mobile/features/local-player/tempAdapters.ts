@@ -36,6 +36,7 @@ export function createWsConnectivity(delayMs: number = UNREACHABLE_AFTER_MS): Ws
     isApiReachable: () => reachable,
     isRemoteControlReady: () => reachable,
     subscribe: (listener) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    subscribeServerId: () => () => undefined,
     reportWsStatus: (status) => {
       if (status === 'connected') setReachable(true);
       else if (reachable && timer === null) timer = setTimeout(() => setReachable(false), delayMs);

@@ -41,6 +41,9 @@ class PlayRecordPayload(BaseModel):
     end_reason: str = Field(min_length=1, max_length=32, pattern=r"^[a-z_]+$")
     source_type: str = Field(min_length=1, max_length=32)
     playlist_id: int | None = Field(default=None, gt=0)
+    # The phone's play id: radio_history.client_play_id makes the import
+    # idempotent forever (receipts expire; a re-appended play must not double).
+    play_id: str | None = Field(default=None, min_length=1, max_length=64)
 
     @field_validator("started_at_utc", "ended_at_utc", mode="before")
     @classmethod
@@ -93,5 +96,6 @@ def record_play(conn: sqlite3.Connection, payload: Mapping[str, Any]) -> Handler
         listened_ms=play.listened_ms,
         reason=play.end_reason,
         source_type=_track_source(conn, play.track_id),
+        client_play_id=play.play_id,
     )
     return HandlerResult(result={"historyId": history_id})

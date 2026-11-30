@@ -56,6 +56,10 @@ class PlayRequest(BaseModel):
     # Position the previous play had reached at that moment; caps its
     # credited listening time.
     previous_play_position_ms: int | None = Field(default=None, ge=0)
+    # radio_history id of the play the phone took over. The two fields above
+    # apply only while that row is still the open one; any other open row
+    # (someone played something else since) closes normally.
+    previous_play_history_id: int | None = None
     # 409 (and no state change) unless track_id can be made the current track.
     require_exact_track: bool = False
 
@@ -182,6 +186,19 @@ def _calculate_final_duration(ended_at: float | None = None) -> int:
     if state.track_started_at:
         duration += max(0, int((end - state.track_started_at) * 1000))
     return cap_listened_ms(duration, state.current_track)
+
+
+def _handback_close(request: PlayRequest) -> tuple[datetime | None, int | None]:
+    """(ended_at, position_ms) for closing the open row on /play. Pure-ish.
+
+    The phone's takeover time and position only describe the row it took over
+    (`previousPlayHistoryId`). Without that id, or once another row is open,
+    the open row closes at now with its own elapsed time.
+    """
+    history_id = request.previous_play_history_id
+    if history_id is None or history_id != get_state().current_history_id:
+        return None, None
+    return request.previous_play_ended_at_utc, request.previous_play_position_ms
 
 
 def _close_open_play(
@@ -601,11 +618,8 @@ async def play(request: PlayRequest, db=Depends(get_db)):
 
     async with _player_lock:
         # 4. End previous history entry (at the handback time, if given)
-        _close_open_play(
-            "new_play",
-            ended_at=request.previous_play_ended_at_utc,
-            position_ms=request.previous_play_position_ms,
-        )
+        ended_at, position_ms = _handback_close(request)
+        _close_open_play("new_play", ended_at=ended_at, position_ms=position_ms)
         if request.context.type == "organizer":
             _dirty_organizer_sessions.discard(request.context.session_id)
 
@@ -658,6 +672,7 @@ async def play(request: PlayRequest, db=Depends(get_db)):
         "active_device_id": active_device_id,
         "current_track_id": queue_tracks[queue_index]["id"],
         "position_ms": request.start_position_ms,
+        "history_id": history_id,
     }
 
 
@@ -686,14 +701,27 @@ def _raise_track_not_playable(track_id: int, window_len: int) -> None:
     )
 
 
+class PauseRequest(BaseModel):
+    """Optional pause precondition."""
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+    # Pause only while this radio_history row is the open play: the phone
+    # undoing its own abandoned handback must never pause a newer play.
+    if_history_id: int | None = None
+
+
 @router.post("/pause")
-async def pause():
-    """Pause playback on active device."""
+async def pause(request: PauseRequest | None = None):
+    """Pause playback on active device (if `ifHistoryId` still names the open play)."""
     async with _player_lock:
         state = get_state()
 
+        expected = request.if_history_id if request else None
+        if expected is not None and expected != state.current_history_id:
+            return {"message": "Not paused: playback moved on", "paused": False}
         if not state.is_playing:
-            return {"message": "Already paused"}
+            return {"message": "Already paused", "paused": False}
 
         # Accumulate listening time and update position
         elapsed_ms = 0
@@ -709,7 +737,7 @@ async def pause():
             }
         )
 
-    return {"message": "Paused"}
+    return {"message": "Paused", "paused": True}
 
 
 class ResumeRequest(BaseModel):

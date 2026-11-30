@@ -46,8 +46,15 @@ export interface ActivePlay extends PlayContext {
   readonly listenedMs: number;
   /** Monotonic time of the last event or checkpoint; `listenedMs` is exact up to here. */
   readonly accruedUntil: number;
-  /** Wall time of the last event or checkpoint. A crash recovery ends the play here. */
+  /** Wall time of the last event or checkpoint (diagnostics; never used for endedAt). */
   readonly lastSeenAt: number;
+  /**
+   * Monotonic time since the play started (playing, paused or buffering) up to
+   * `accruedUntil`. endedAt = startedAt + max(elapsedMs, listenedMs), so a
+   * wall-clock jump can't make a play end before it started or shorter than
+   * its listening time (the server rejects both).
+   */
+  readonly elapsedMs: number;
   readonly positionMs: number;
 }
 
@@ -71,19 +78,23 @@ export interface RecorderState {
 
 export const INITIAL_RECORDER: RecorderState = { active: null, completed: [] };
 
-/** Fold time since `accruedUntil` into `listenedMs` (only while playing; never backwards). */
+/** Fold time since `accruedUntil` into `elapsedMs`, and into `listenedMs` while playing (never backwards). */
 const accrue = (play: ActivePlay, stamp: Stamp): ActivePlay => {
   const until = Math.max(stamp.mono, play.accruedUntil);
-  const gained = play.status === 'playing' ? until - play.accruedUntil : 0;
+  const passed = until - play.accruedUntil;
+  const gained = play.status === 'playing' ? passed : 0;
   const lastSeenAt = Math.max(stamp.at, play.lastSeenAt);
-  return { ...play, listenedMs: play.listenedMs + gained, accruedUntil: until, lastSeenAt };
+  return { ...play, listenedMs: play.listenedMs + gained, elapsedMs: play.elapsedMs + passed, accruedUntil: until, lastSeenAt };
 };
 
-const toRecord = (play: ActivePlay, endedAt: number, reason: EndReason): PlayRecord => ({
+/** Wall end time derived from the start and monotonic elapsed time, never shorter than listened. */
+const endedAtOf = (play: ActivePlay): number => play.startedAt + Math.round(Math.max(play.elapsedMs, play.listenedMs));
+
+const toRecord = (play: ActivePlay, reason: EndReason): PlayRecord => ({
   id: play.id,
   trackId: play.trackId,
   startedAtUtc: new Date(play.startedAt).toISOString(),
-  endedAtUtc: new Date(Math.max(endedAt, play.startedAt)).toISOString(),
+  endedAtUtc: new Date(endedAtOf(play)).toISOString(),
   listenedMs: Math.round(play.listenedMs),
   endReason: reason,
   sourceType: play.sourceType,
@@ -94,7 +105,7 @@ const toRecord = (play: ActivePlay, endedAt: number, reason: EndReason): PlayRec
 const close = (state: RecorderState, stamp: Stamp, reason: EndReason): RecorderState => {
   if (!state.active) return state;
   const play = accrue(state.active, stamp);
-  return { active: null, completed: [...state.completed, toRecord(play, play.lastSeenAt, reason)] };
+  return { active: null, completed: [...state.completed, toRecord(play, reason)] };
 };
 
 const start = (state: RecorderState, e: Extract<PlayerEvent, { type: 'started' }>): RecorderState => {
@@ -108,6 +119,7 @@ const start = (state: RecorderState, e: Extract<PlayerEvent, { type: 'started' }
     startedAt: e.at,
     status: 'playing',
     listenedMs: 0,
+    elapsedMs: 0,
     accruedUntil: e.mono,
     lastSeenAt: e.at,
     positionMs: 0,
@@ -165,7 +177,8 @@ export const takeCompleted = (state: RecorderState): { state: RecorderState; rec
 
 /**
  * After process death: the persisted active play (saved after each checkpoint)
- * ends at its last checkpoint. Time after that is unknown and not counted.
+ * ends at its last checkpoint (start + elapsed). Time after that is unknown
+ * and not counted.
  */
 export const recoverAfterCrash = (persisted: ActivePlay | null): PlayRecord | null =>
-  persisted ? toRecord(persisted, persisted.lastSeenAt, 'interrupted') : null;
+  persisted ? toRecord(persisted, 'interrupted') : null;

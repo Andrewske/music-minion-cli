@@ -30,6 +30,8 @@ export interface DriverRuntime {
   readonly deliveryError: string | null;
   /** `<generation>:<media id>` whose Ended was handled (each terminal state once). */
   readonly endedFor: string | null;
+  /** Bumped by every local transport action (play, pause, seek, skip): fences a handback. */
+  readonly transportSeq: number;
 }
 
 export interface LocalPlayerState {
@@ -44,11 +46,13 @@ export interface LocalPlayerState {
   readonly session: RecorderSession;
   /** Set when local took over a server play; "Resume on server" closes that play with it. */
   readonly takeover: TakeoverMark | null;
+  /** Server the local queue's track ids belong to; plays and handbacks use it. */
+  readonly queueServerId: string | null;
   readonly runtime: DriverRuntime;
 }
 
 export const INITIAL_RUNTIME: DriverRuntime = {
-  pendingReason: null, retriedItemId: null, consecutiveErrors: 0, sources: {}, delivering: [], deliveryError: null, endedFor: null,
+  pendingReason: null, retriedItemId: null, consecutiveErrors: 0, sources: {}, delivering: [], deliveryError: null, endedFor: null, transportSeq: 0,
 };
 
 export const INITIAL_LOCAL_STATE: LocalPlayerState = {
@@ -60,6 +64,7 @@ export const INITIAL_LOCAL_STATE: LocalPlayerState = {
   restored: false,
   session: INITIAL_SESSION,
   takeover: null,
+  queueServerId: null,
   runtime: INITIAL_RUNTIME,
 };
 
