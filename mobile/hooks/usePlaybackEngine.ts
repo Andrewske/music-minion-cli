@@ -41,8 +41,7 @@ function setupPlayer(): void {
 }
 
 /**
- * Drives RNTP from the player store: load, play/pause, volume, seeks and
- * scrobble timing. Mount it ONCE, via <PlaybackEngine /> (renders null).
+ * Drives RNTP from the player store: load, play/pause, volume and seeks. Mount it ONCE, via <PlaybackEngine /> (renders null).
  *
  * It subscribes to the whole store, so it must not live in a component that
  * renders UI: every store change would re-render that tree. It also holds no
@@ -55,7 +54,6 @@ function setupPlayer(): void {
 export function usePlaybackEngine(): void {
   const store = usePlayerStore();
   const lastLoadedTrackIdRef = useRef<number | null>(null);
-  const scrobbleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     setupPlayer();
@@ -137,32 +135,4 @@ export function usePlaybackEngine(): void {
 
     TrackPlayer.seekTo(getCurrentPosition(store) / 1000);
   }, [store.lastSeekAt, store.isThisDeviceActive]);
-
-  // Scrobble tracking
-  useEffect(() => {
-    if (!store.isPlaying || !store.isThisDeviceActive || !store.currentTrack) return;
-    if (store.scrobbledThisPlaythrough) return;
-
-    const duration = (store.currentTrack.duration ?? 0) * 1000;
-    const threshold = Math.min(duration * 0.5, 30000);
-    const currentPos = getCurrentPosition(store);
-    const remaining = threshold - currentPos;
-
-    if (remaining <= 0) {
-      store.onTrackPlayed(store.currentTrack.id, currentPos);
-      return;
-    }
-
-    scrobbleTimerRef.current = setTimeout(() => {
-      const pos = getCurrentPosition(usePlayerStore.getState());
-      const trackId = usePlayerStore.getState().currentTrack?.id;
-      if (trackId && !usePlayerStore.getState().scrobbledThisPlaythrough) {
-        usePlayerStore.getState().onTrackPlayed(trackId, pos);
-      }
-    }, remaining);
-
-    return () => {
-      if (scrobbleTimerRef.current) clearTimeout(scrobbleTimerRef.current);
-    };
-  }, [store.currentTrack?.id, store.isPlaying, store.scrobbledThisPlaythrough]);
 }

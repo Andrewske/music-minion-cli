@@ -19,7 +19,7 @@ from ..domain.library.models import Track
 
 
 # Database schema version for migrations
-SCHEMA_VERSION = 78  # bucket_rank_applications (organizer bulk ELO)
+SCHEMA_VERSION = 79  # offline_command_receipts (offline outbox commands)
 
 
 # Initial top 50 curated emojis for music reactions
@@ -874,6 +874,29 @@ def _migrate_v78_bucket_rank_applications(conn) -> None:
     conn.execute("""
         CREATE INDEX IF NOT EXISTS idx_bucket_rank_apps_playlist
         ON bucket_rank_applications(playlist_id, created_at DESC)
+    """)
+
+
+def _migrate_v79_offline_command_receipts(conn) -> None:
+    """One row per offline outbox command, keyed by the client's command id.
+
+    The receipt is inserted in the same transaction as the command's DB writes,
+    so a replayed id returns the stored outcome instead of applying twice.
+    """
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS offline_command_receipts (
+            command_id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            payload_hash TEXT NOT NULL,
+            status TEXT NOT NULL,
+            result_json TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            applied_at TIMESTAMP
+        )
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_offline_command_receipts_created
+        ON offline_command_receipts(created_at)
     """)
 
 
@@ -3902,6 +3925,14 @@ def migrate_database(conn, current_version: int) -> None:
         conn.execute("RELEASE SAVEPOINT migrate_v78")
         conn.commit()
         logger.info("  ✓ Migration to v78 complete: bucket_rank_applications")
+
+    if current_version < 79:
+        logger.info("Running migration to v79: offline command receipts...")
+        conn.execute("SAVEPOINT migrate_v79")
+        _migrate_v79_offline_command_receipts(conn)
+        conn.execute("RELEASE SAVEPOINT migrate_v79")
+        conn.commit()
+        logger.info("  ✓ Migration to v79 complete: offline_command_receipts")
 
 
 def ensure_schema_not_newer(conn: sqlite3.Connection, db_path: Path) -> None:

@@ -432,26 +432,6 @@ export function usePlayer() {
     activeAudio,
   ]);
 
-  // Scrobble tracking: fire onTrackPlayed at 50% or 30s (once per playthrough)
-  useEffect(() => {
-    if (!store.isPlaying || !isAudioOwner || !store.currentTrack) return;
-    if (store.scrobbledThisPlaythrough) return;
-
-    const duration = (store.currentTrack.duration ?? 0) * 1000;
-    const threshold = Math.min(duration * 0.5, 30000);
-
-    const checkScrobble = (): void => {
-      const position = getCurrentPosition(store);
-      if (position >= threshold && !store.scrobbledThisPlaythrough && store.currentTrack) {
-        store.onTrackPlayed(store.currentTrack.id, position);
-      }
-    };
-
-    const timeout = setTimeout(checkScrobble, threshold - store.positionMs);
-    return () => clearTimeout(timeout);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [store.currentTrack?.id, store.isPlaying, store.scrobbledThisPlaythrough, isAudioOwner]);
-
   // Error handler on active element with circuit breaker.
   // 3 errors within 10s trips the breaker and stops auto-skip cascade.
   // Before applying the policy, a short reauth probe checks whether the

@@ -11,7 +11,6 @@
 | `04_organizer.yml` | create bucket → assign track | mildly mutates session state on backend |
 | `05_pause_resume.yml` | pause → position frozen; resume → advances | asserts on `seek-position` (RNTP progress), not just the icon |
 | `06_seek.yml` | tap slider at 75% → position lands 60-90% and keeps advancing | `tapOn` + `point` inside the slider element |
-| `07_scrobble.yml` | `now-playing-scrobbled` appears at min(50%, 30s) | plays "the" then "love" so it is always a fresh playthrough; one real scrobble lands in history |
 | `08_auto_advance.yml` | seek to 98% → queue index +1, new title, new track plays | search queues the rest of the results |
 | `09_bad_stream_skip.yml` | armed bad URL → retry → banner → auto-skip | **needs E2E build** (`EXPO_PUBLIC_E2E=1`, see below) |
 | `10_background.yml` | Home key 12s → media notification shows track → position advanced | proves the player service kept running, not audible output |
@@ -56,7 +55,7 @@ If the installed APK wasn't built by `e2e.sh`, that flow fails at the banner wai
 | `app/(main)/organizer/index.tsx` | `organizer-playlist-option` (first row) |
 | `app/(main)/organizer/[sessionId].tsx` | `bucket-name-input`, `create-bucket-btn`, `track-row` (first) |
 | `components/player/PlayerBar.tsx` | `player-bar`, `player-track-title`, `player-bar-expand` (opens Now Playing), `player-play-pause` (label Play/Pause), `player-next` |
-| `components/player/NowPlaying.tsx` | `now-playing-title` (long-press = E2E seam), `now-playing-prev`, `now-playing-play-pause` (label Play/Pause), `now-playing-next`, `now-playing-queue-info` ("N / M in queue"), `now-playing-scrobbled` |
+| `components/player/NowPlaying.tsx` | `now-playing-title` (long-press = E2E seam), `now-playing-prev`, `now-playing-play-pause` (label Play/Pause), `now-playing-next`, `now-playing-queue-info` ("N / M in queue") |
 | `components/player/SeekSlider.tsx` | `seek-slider`, `seek-position`, `seek-duration` (m:ss) |
 | `components/player/PlaybackErrorBanner.tsx` | `playback-error-banner`, `playback-error-retry`, `playback-error-dismiss` |
 

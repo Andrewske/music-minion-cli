@@ -119,6 +119,7 @@ from .routers import (
     follow_suggestions,
     follow_connections,
     unfollow_suggestions,
+    offline,
 )
 from .routers.playlists import router as playlists_router
 
@@ -150,6 +151,7 @@ app.include_router(follow_sync.router)
 app.include_router(follow_suggestions.router)
 app.include_router(follow_connections.router)
 app.include_router(unfollow_suggestions.router)
+app.include_router(offline.router, prefix="/api", tags=["offline"])
 
 
 @app.get("/health")

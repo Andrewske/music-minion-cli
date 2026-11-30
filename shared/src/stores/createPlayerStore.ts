@@ -83,7 +83,6 @@ export interface PlayerState {
   sortField: string | null;
   sortDirection: 'asc' | 'desc' | null;
   clockOffset: number;
-  scrobbledThisPlaythrough: boolean;
   thisDeviceId: string;
   thisDeviceName: string;
   /**
@@ -152,7 +151,6 @@ export interface PlayerActions {
   syncDevices: (devices: Device[]) => void;
   setPlaybackError: (error: string | null) => void;
   retryPlayback: () => void;
-  onTrackPlayed: (trackId: number, playedMs: number) => void;
   renameDevice: (name: string) => void;
   registerDevice: () => void;
   set: (partial: Partial<PlayerState>) => void;
@@ -238,7 +236,6 @@ export const createPlayerStore = (deps: PlatformDeps) => {
     sortField: null,
     sortDirection: null,
     clockOffset: 0,
-    scrobbledThisPlaythrough: false,
     thisDeviceId: generateDeviceIdFn(),
     thisDeviceName: getDeviceNameFn(),
     isAudioLeader: true,
@@ -361,7 +358,6 @@ export const createPlayerStore = (deps: PlatformDeps) => {
         trackStartedAt: Date.now() + state.clockOffset,
         positionMs: 0,
         isPlaying: state.isPlaying,
-        scrobbledThisPlaythrough: false,
         pendingLocalAdvance: true,
       };
     };
@@ -528,7 +524,6 @@ export const createPlayerStore = (deps: PlatformDeps) => {
               queueIndex: state.queueIndex - 1,
               positionMs: 0,
               trackStartedAt: restartedAt,
-              scrobbledThisPlaythrough: false,
             });
           }
         }
@@ -700,7 +695,6 @@ export const createPlayerStore = (deps: PlatformDeps) => {
 
       const prevTrackId = get().currentTrack?.id;
       const newTrackId = state.currentTrack?.id;
-      const scrobbledThisPlaythrough = prevTrackId === newTrackId ? get().scrobbledThisPlaythrough : false;
       const currentTrack = prevTrackId === newTrackId && prevTrackId != null
         ? get().currentTrack
         : state.currentTrack;
@@ -728,7 +722,6 @@ export const createPlayerStore = (deps: PlatformDeps) => {
         sortField,
         sortDirection,
         clockOffset,
-        scrobbledThisPlaythrough,
         isThisDeviceActive: state.activeDeviceId === get().thisDeviceId,
         currentContext: state.currentContext ?? get().currentContext,
         lastSeekAt: isRemoteSeek ? nextSeekStamp(current.lastSeekAt) : current.lastSeekAt,
@@ -764,19 +757,6 @@ export const createPlayerStore = (deps: PlatformDeps) => {
         // Preserve the play context so the queue survives the retry; a bare
         // track context would collapse the queue to this single track.
         get().play(currentTrack, currentContext ?? { type: 'track' });
-      }
-    },
-
-    onTrackPlayed: async (trackId: number, playedMs: number) => {
-      set({ scrobbledThisPlaythrough: true });
-      try {
-        await fetch(`${getApiBase()}/tracks/${trackId}/scrobble`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ played_ms: Math.round(playedMs) }),
-        });
-      } catch {
-        // Ignore scrobble errors
       }
     },
 
