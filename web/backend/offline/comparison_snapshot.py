@@ -11,6 +11,11 @@ import sqlite3
 from datetime import UTC, datetime
 from typing import Any
 
+from web.backend.library_relpath import (
+    compute_library_relpath,
+    configured_library_roots,
+)
+
 _TRACKS_SQL = """
 SELECT t.id, t.title, t.artist, t.duration, t.local_path,
        COALESCE(per.rating, 1500.0) AS rating,
@@ -46,7 +51,9 @@ def _track(row: sqlite3.Row) -> dict[str, Any]:
         "title": row["title"],
         "artist": row["artist"],
         "duration": row["duration"],
-        "localPath": row["local_path"],
+        "libraryRelpath": compute_library_relpath(
+            row["local_path"], configured_library_roots()
+        ),
         "rating": row["rating"],
         "comparisonCount": row["comparison_count"],
         "wins": row["wins"],

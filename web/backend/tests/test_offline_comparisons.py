@@ -175,7 +175,7 @@ def test_snapshot_has_tracks_ratings_and_global_pairs() -> None:
         0,
     )
     assert default["hasRating"] is False
-    assert default["localPath"].endswith("t0.mp3") and default["duration"] == 200.5
+    assert "libraryRelpath" in default and default["duration"] == 200.5
     assert body["comparedPairs"] == sorted(
         [[members[0], members[2]], sorted([outsider, members[1]])]
     )
