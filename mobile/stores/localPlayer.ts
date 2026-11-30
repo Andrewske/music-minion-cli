@@ -13,7 +13,7 @@ import {
   handleLocalEvent, localNext, localPause, localPlay, localPrev, restoreLocal, seekLocal, toggleLocalShuffle,
 } from '../features/local-player/localDriver';
 import type { LocalDriverDeps } from '../features/local-player/localDriver';
-import { maybeTakeOver, playTracks, resumeOnServer, watchConnectivity } from '../features/local-player/controller';
+import { maybeTakeOver, playLocally, playTracks, resumeOnServer, watchConnectivity } from '../features/local-player/controller';
 import type { ControllerDeps, PlayRequestBody } from '../features/local-player/controller';
 import type { TransportActions } from '../features/local-player/facade';
 import { connectivityPort, outboxEnqueue, preparedPlaylistsPort } from '../features/local-player/dataLayerAdapters';
@@ -107,6 +107,10 @@ export const handleLocalPlaybackEvent = (event: Parameters<typeof handleLocalEve
 
 export const playFromContext = (track: Track, context: PlayContext, visible: readonly Track[]): Promise<void> =>
   playTracks(controllerDeps, track, context, visible);
+
+/** Local player only (on-device files), even when the server is reachable. */
+export const playTracksLocally = (track: Track, context: PlayContext, tracks: readonly Track[]): Promise<void> =>
+  playLocally(controllerDeps, track, context, tracks);
 
 export const resumePlaybackOnServer = (): Promise<boolean> => resumeOnServer(controllerDeps);
 

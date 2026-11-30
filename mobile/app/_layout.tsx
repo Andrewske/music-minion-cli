@@ -16,6 +16,7 @@ import { useLocalLibraryStore } from '../stores/localLibraryStore';
 import { useServerUrl } from '../hooks/useServerUrl';
 import { useSyncWebSocket } from '../hooks/useSyncWebSocket';
 import { useOfflineRuntime } from '../hooks/useOfflineRuntime';
+import { useComparisonCacheSync } from '../hooks/useComparisonCacheSync';
 import { PlayerBar } from '../components/player/PlayerBar';
 import { ConnectionStatus } from '../components/ConnectionStatus';
 import { ConnectionStatusContext } from '../hooks/useConnectionStatus';
@@ -72,6 +73,7 @@ function AppContent() {
 
   // Offline data layer: /health probes, onlineManager, outbox drains, snapshot refresh.
   useOfflineRuntime(serverUrl, status);
+  useComparisonCacheSync();
 
   if (isLoading) {
     return (

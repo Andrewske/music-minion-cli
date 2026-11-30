@@ -97,6 +97,16 @@ export async function playTracks(deps: ControllerDeps, track: Track, context: Pl
   await startLocal(deps.driver, { tracks: withStart, startTrackId: track.id, shuffle, context });
 }
 
+/**
+ * Play `track` on the local player regardless of reachability: callers that
+ * work from on-device files (offline comparisons) must not hand audio to the
+ * server even if it comes back mid-session.
+ */
+export async function playLocally(deps: ControllerDeps, track: Track, context: PlayContext, tracks: readonly Track[]): Promise<void> {
+  const withStart = tracks.some((t) => t.id === track.id) ? tracks : [track, ...tracks];
+  await startLocal(deps.driver, { tracks: withStart, startTrackId: track.id, shuffle: false, context });
+}
+
 /** Server context for the handback: the original one, else the local queue in order. */
 export const handbackContext = (handback: Handback, queueIds: readonly number[]): PlayContext =>
   handback.context ?? { type: 'feed', track_ids: [...queueIds], shuffle: false };

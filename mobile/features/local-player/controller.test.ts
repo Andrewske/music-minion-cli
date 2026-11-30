@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPlayerStore } from '@music-minion/shared';
-import type { PlayerStore, Track } from '@music-minion/shared';
+import type { PlayContext, PlayerStore, Track } from '@music-minion/shared';
 import type { StoreApi, UseBoundStore } from 'zustand';
-import { maybeTakeOver, playTracks, resumeOnServer, watchConnectivity } from './controller';
+import { maybeTakeOver, playLocally, playTracks, resumeOnServer, watchConnectivity } from './controller';
 import type { ControllerDeps, PlayRequestBody } from './controller';
 import { startLocal } from './localDriver';
 import { createHarness, track, tracks } from './testHarness';
@@ -143,6 +143,33 @@ describe('starting playback', () => {
     await playTracks(c.deps, track(2), { type: 'track' }, tracks(1, 2));
     expect(play).toHaveBeenCalledTimes(1);
     expect(c.h.deps.store.getState().ownership.owner).toBe('server');
+  });
+});
+
+describe('playLocally (comparison A/B)', () => {
+  const pairContext: PlayContext = { type: 'comparison', track_ids: [5, 6], shuffle: false };
+
+  it('uses the local player even while the server is reachable', async () => {
+    const c = setup();
+    c.connectivity.reportWsStatus('connected');
+    const play = vi.fn(async () => undefined);
+    c.server.setState({ play });
+    await playLocally(c.deps, track(6), pairContext, tracks(5, 6));
+    expect(play).not.toHaveBeenCalled();
+    const s = c.h.deps.store.getState();
+    expect(s.ownership.owner).toBe('local');
+    expect(s.queue.tracks.map((t) => t.id)).toEqual([5, 6]);
+    expect(s.queue.tracks[s.queue.index]?.id).toBe(6);
+    expect(s.context).toEqual(pairContext);
+  });
+
+  it('keeps pair order (never shuffles) and adds a start track missing from the list', async () => {
+    const c = setup();
+    c.server.setState({ shuffleEnabled: true });
+    await playLocally(c.deps, track(9), pairContext, tracks(5, 6));
+    const s = c.h.deps.store.getState();
+    expect(s.queue.tracks.map((t) => t.id)).toEqual([9, 5, 6]);
+    expect(s.queue.tracks[s.queue.index]?.id).toBe(9);
   });
 });
 
