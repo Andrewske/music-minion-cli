@@ -6,6 +6,7 @@ import {
   type AppendContext,
   type AppliedRecord,
   type CommandResult,
+  type CoverageLoss,
   type CommandResultStatus,
   type OutboxCommand,
   type OutboxCommandInput,
@@ -172,7 +173,16 @@ export const noteSendError = (log: OutboxLog, ids: readonly string[], error: str
 
 export const appliedOf = (log: OutboxLog): readonly AppliedRecord[] => log.applied ?? [];
 
-const toApplied = (e: OutboxEntry, now: Date): AppliedRecord => ({
+/** Applied outcomes ever journaled; a read capturing this before its request saw records up to it. */
+export const appliedMark = (log: OutboxLog): number => log.appliedCount ?? 0;
+
+export const coverageOf = (log: OutboxLog): readonly CoverageLoss[] => log.coverageLost ?? [];
+
+/** Did `entityKey` on `serverId` lose journal records its snapshot never acked? */
+export const coverageLost = (log: OutboxLog, serverId: string, entityKey: string): boolean =>
+  coverageOf(log).some((c) => c.serverId === serverId && c.entityKey === entityKey);
+
+const toApplied = (e: OutboxEntry, now: Date, appliedSeq: number): AppliedRecord => ({
   id: e.id,
   seq: e.seq,
   kind: e.kind,
@@ -181,18 +191,41 @@ const toApplied = (e: OutboxEntry, now: Date): AppliedRecord => ({
   serverId: e.serverId,
   firstSentAt: e.firstSentAt ?? e.createdAt,
   appliedAt: now.toISOString(),
+  appliedSeq,
 });
 
+/** Marks for the entities of `evicted` (one per server + entity, latest mark wins). */
+const withLosses = (log: OutboxLog, evicted: readonly AppliedRecord[], mark: number): readonly CoverageLoss[] => {
+  const fresh = evicted.flatMap((r) => r.entityKeys.map((entityKey) => ({ serverId: r.serverId, entityKey, lostAtMark: mark })));
+  const key = (c: CoverageLoss): string => `${c.serverId}\u0000${c.entityKey}`;
+  return [...new Map([...coverageOf(log), ...fresh].map((c) => [key(c), c] as const)).values()];
+};
+
+/** Keep the journal under the cap; whatever drops leaves a coverage mark. */
+const capJournal = (log: OutboxLog, applied: readonly AppliedRecord[], mark: number): Pick<OutboxLog, 'applied' | 'coverageLost'> => {
+  const overflow = applied.length - APPLIED_JOURNAL_CAP;
+  if (overflow <= 0) return { applied, ...(log.coverageLost ? { coverageLost: log.coverageLost } : {}) };
+  return { applied: applied.slice(overflow), coverageLost: withLosses(log, applied.slice(0, overflow), mark) };
+};
+
 /**
- * Drop applied entries; journaled kinds move to `applied` in the same write.
- * `nextSeq` is kept so seqs are never reused.
+ * Drop applied entries; journaled kinds move to `applied` in the same write,
+ * each with the next appliedSeq. `nextSeq` is kept so seqs are never reused.
  */
 export const compact = (log: OutboxLog, now: Date): OutboxLog => {
   const done = log.entries.filter((e) => e.state === 'done');
   if (done.length === 0) return log;
-  const journaled = done.filter((e) => JOURNALED_KINDS.has(e.kind)).map((e) => toApplied(e, now));
-  const applied = [...appliedOf(log), ...journaled].slice(-APPLIED_JOURNAL_CAP);
-  return { ...log, entries: log.entries.filter((e) => e.state !== 'done'), applied };
+  const start = appliedMark(log);
+  const journaled = done.filter((e) => JOURNALED_KINDS.has(e.kind)).map((e, i) => toApplied(e, now, start + i + 1));
+  const mark = start + journaled.length;
+  const capped = capJournal(log, [...appliedOf(log), ...journaled], mark);
+  return { ...log, entries: log.entries.filter((e) => e.state !== 'done'), appliedCount: mark, ...capped };
+};
+
+/** A snapshot of `entityKey` read after `readMark` replaces whatever the dropped records held. */
+export const clearCoverage = (log: OutboxLog, serverId: string, entityKey: string, readMark: number): OutboxLog => {
+  const keep = coverageOf(log).filter((c) => !(c.serverId === serverId && c.entityKey === entityKey && readMark >= c.lostAtMark));
+  return keep.length === coverageOf(log).length ? log : { ...log, coverageLost: keep };
 };
 
 /** A snapshot writer incorporated these outcomes: drop them from the journal. */

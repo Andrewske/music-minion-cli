@@ -108,9 +108,46 @@ describe('file outbox storage', () => {
   });
 });
 
+describe('schema-checked generations (round 3)', () => {
+  const sealed = (value: unknown): string => {
+    const text = JSON.stringify(value);
+    return `${text}\n//durable-length:${text.length}`;
+  };
+
+  it('a sealed generation that is valid JSON but not an outbox is skipped on read', async () => {
+    await createFileOutboxStorage().save(log1);
+    fs.files.set(`${DIR}/outbox.gen-2.json`, sealed({ nextSeq: 'x', entries: [] }));
+    expect(await createFileOutboxStorage().load()).toEqual(log1);
+  });
+
+  it('pruning keeps the newest schema-valid older copy, not a schema-invalid newer one', async () => {
+    const storage = createFileOutboxStorage();
+    await storage.save(log1);
+    fs.files.set(`${DIR}/outbox.gen-2.json`, sealed({ nextSeq: 2, entries: [{ id: 'x' }] }));
+    await storage.save(log2);
+    expect(names()).toEqual([`${DIR}/outbox.gen-1.json`, `${DIR}/outbox.gen-3.json`]);
+  });
+
+  it('round-trips the applied counter and coverage marks', async () => {
+    const log = { ...log1, applied: [], appliedCount: 7, coverageLost: [{ serverId: 's', entityKey: 'playlist:1', lostAtMark: 7 }] };
+    await createFileOutboxStorage().save(log);
+    expect(await createFileOutboxStorage().load()).toEqual(log);
+  });
+});
+
 describe('parseStoredLog', () => {
   it('rejects malformed shapes and entries', () => {
     expect(() => parseStoredLog({ entries: [] })).toThrow(/unexpected shape/);
     expect(() => parseStoredLog({ nextSeq: 2, entries: [{ id: 'x' }] })).toThrow(/entry 0/);
+  });
+
+  it('validates every entry field, applied records and coverage marks', () => {
+    const good = log1.entries[0];
+    expect(() => parseStoredLog({ nextSeq: 2, entries: [{ ...good, state: 'bogus' }] })).toThrow(/entry 0/);
+    expect(() => parseStoredLog({ nextSeq: 2, entries: [{ ...good, attempts: '1' }] })).toThrow(/entry 0/);
+    expect(() => parseStoredLog({ nextSeq: 2, entries: [{ ...good, entityKeys: [1] }] })).toThrow(/entry 0/);
+    expect(() => parseStoredLog({ nextSeq: 2, entries: [], applied: [{ id: 'a' }] })).toThrow(/applied record 0/);
+    expect(() => parseStoredLog({ nextSeq: 2, entries: [], coverageLost: [{ serverId: 's' }] })).toThrow(/coverage mark 0/);
+    expect(() => parseStoredLog({ nextSeq: 2, entries: [], appliedCount: 'x' })).toThrow(/appliedCount/);
   });
 });

@@ -138,8 +138,8 @@ describe('writeDurable / readDurable', () => {
     await expect(save(fs, { v: 3 })).rejects.toThrow(CRASH); // torn gen-3 too
     restart(fs);
     expect(await load(fs)).toEqual({ v: 1 });
-    fs.budget = 2; // write gen-4, then crash mid-prune
-    await expect(save(fs, { v: 4 })).rejects.toThrow(CRASH);
+    fs.budget = 2; // write gen-4, then a failure mid-prune: the write itself committed
+    await expect(save(fs, { v: 4 })).resolves.toBeUndefined();
     restart(fs);
     expect(await load(fs)).toEqual({ v: 4 });
     await save(fs, { v: 5 });
@@ -161,6 +161,25 @@ describe('writeDurable / readDurable', () => {
     const fs = crashFs();
     fs.files.set('log.json.tmp', JSON.stringify({ v: 'tmp' }));
     expect(await load(fs)).toEqual({ v: 'tmp' });
+  });
+
+  it('a prune failure after the new generation is written is success with a warning', async () => {
+    const fs = crashFs();
+    await save(fs, { v: 1 });
+    await save(fs, { v: 2 });
+    const warnings: string[] = [];
+    fs.budget = 1; // the write succeeds, the first remove throws
+    await expect(writeDurable(fs, 'log.json', JSON.stringify({ v: 3 }), parseObj, (w) => warnings.push(w))).resolves.toBeUndefined();
+    expect(warnings).toEqual([expect.stringMatching(/cleanup.*log\.json.*simulated crash/)]);
+    restart(fs);
+    expect(await load(fs)).toEqual({ v: 3 });
+  });
+
+  it('a failed write of the new generation still rejects', async () => {
+    const fs = crashFs();
+    await save(fs, { v: 1 });
+    fs.budget = 0;
+    await expect(save(fs, { v: 2 })).rejects.toThrow(CRASH);
   });
 
   it('removeDurable removes every copy', async () => {

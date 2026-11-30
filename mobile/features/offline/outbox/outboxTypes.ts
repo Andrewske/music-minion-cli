@@ -65,6 +65,25 @@ export interface AppliedRecord {
   readonly firstSentAt: string;
   /** ISO: client time the result was recorded; the server applied it no later. */
   readonly appliedAt: string;
+  /**
+   * Position in the log's applied counter (`OutboxLog.appliedCount`). A read
+   * that captured the counter at `m` before its request was sent saw every
+   * record with appliedSeq <= m (the server applied them before it recorded
+   * them). Absent on records written before round 3.
+   */
+  readonly appliedSeq?: number;
+}
+
+/**
+ * The journal hit APPLIED_JOURNAL_CAP and dropped records of `entityKey`
+ * before any snapshot acked them: that entity's prepared copy may miss them.
+ * Cleared by a snapshot of the entity read after `lostAtMark`.
+ */
+export interface CoverageLoss {
+  readonly serverId: string;
+  readonly entityKey: string;
+  /** `appliedCount` when the records were dropped. */
+  readonly lostAtMark: number;
 }
 
 export interface OutboxLog {
@@ -72,6 +91,10 @@ export interface OutboxLog {
   readonly entries: readonly OutboxEntry[];
   /** Unacked applied outcomes, oldest first. Absent = empty (older files). */
   readonly applied?: readonly AppliedRecord[];
+  /** Applied outcomes ever journaled (monotonic, survives acks). Absent = 0. */
+  readonly appliedCount?: number;
+  /** Entities whose journal records were dropped at the cap. Absent = none. */
+  readonly coverageLost?: readonly CoverageLoss[];
 }
 
 /** Kinds whose applied outcomes prepared snapshots must fold in (comparisons, organizer). */
@@ -82,7 +105,12 @@ export const JOURNALED_KINDS: ReadonlySet<string> = new Set([
   'bucket.unassign',
 ]);
 
-/** Oldest records drop past this, so a journal nobody acks (entity not prepared) stays bounded. */
+/**
+ * Past this the oldest records drop, so a journal nobody acks (entity no
+ * longer prepared, another server) stays bounded. A drop is never silent:
+ * it leaves a `CoverageLoss` mark that blocks offline use of that entity's
+ * snapshot until a fresh one is read.
+ */
 export const APPLIED_JOURNAL_CAP = 2000;
 
 /** What the UI hands the outbox; the rest is filled in by `appendEntry`. */

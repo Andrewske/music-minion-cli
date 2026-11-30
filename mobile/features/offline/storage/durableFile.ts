@@ -123,12 +123,25 @@ const pruneOlder = async <T>(fs: DirFs, older: readonly Candidate[], parse: Pars
   }
 };
 
-/** Commit `text` as a new generation of `name`, then prune. See the module comment. */
-export const writeDurable = async <T>(fs: DirFs, name: string, text: string, parse: Parse<T>): Promise<void> => {
+/** Receives non-fatal problems (a failed cleanup after a committed write). */
+export type Warn = (message: string) => void;
+
+/**
+ * Commit `text` as a new generation of `name`, then prune. See the module
+ * comment. `parse` decides which older copy is still usable, so it must be
+ * the caller's full schema check, not just JSON syntax. Once the new
+ * generation is written the write has succeeded: a failing prune only leaves
+ * extra files behind, reported through `warn`.
+ */
+export const writeDurable = async <T>(fs: DirFs, name: string, text: string, parse: Parse<T>, warn?: Warn): Promise<void> => {
   const older = candidatesFor(name, fs.list());
   const gen = Math.max(0, ...older.map((c) => c.rank)) + 1;
   fs.write(generationFile(name, gen), sealText(text));
-  await pruneOlder(fs, older, parse);
+  try {
+    await pruneOlder(fs, older, parse);
+  } catch (err) {
+    warn?.(`cleanup of older copies of ${name} failed after writing generation ${gen}: ${errorText(err)}`);
+  }
 };
 
 /** Remove every copy of `name`. */

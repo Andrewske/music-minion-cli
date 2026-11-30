@@ -2,6 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   ackApplied,
   appendEntry,
+  appliedMark,
+  clearCoverage,
+  coverageLost,
   applyServerResults,
   blockedIds,
   compact,
@@ -15,7 +18,7 @@ import {
   toCommand,
   unsettled,
 } from './outbox';
-import { EMPTY_LOG, STALE_SENT_AFTER_MS, type OutboxCommandInput, type OutboxLog } from './outboxTypes';
+import { APPLIED_JOURNAL_CAP, EMPTY_LOG, STALE_SENT_AFTER_MS, type OutboxCommandInput, type OutboxLog } from './outboxTypes';
 
 const NOW = new Date('2026-11-30T12:00:00Z');
 const cmd = (keys: string[], kind = 'bucket.assign'): OutboxCommandInput => ({
@@ -357,5 +360,43 @@ describe('applied journal', () => {
     ]), NOW);
     expect(ackApplied(two, ['a']).applied?.map((r) => r.id)).toEqual(['b']);
     expect(ackApplied(two, ['zzz'])).toBe(two);
+  });
+});
+
+describe('applied sequence + journal cap (round 3)', () => {
+  const applyAll = (log: OutboxLog, idList: string[], at: Date = NOW): OutboxLog =>
+    compact(applyServerResults(markSent(log, idList, at), idList.map((id) => ({ id, status: 'applied' as const }))), at);
+  const many = (n: number, key: (i: number) => string, server = 'srv'): OutboxLog =>
+    Array.from({ length: n }, (_, i) => i).reduce(
+      (log, i) => appendEntry(log, cmd([key(i)]), { id: `e${i}`, now: NOW, serverId: server }),
+      EMPTY_LOG,
+    );
+
+  it('stamps each journaled record with a monotonic appliedSeq that survives acks', () => {
+    const first = applyAll(build([{ id: 'a', keys: ['session:s'] }]), ['a']);
+    expect(first.applied?.[0].appliedSeq).toBe(1);
+    expect(appliedMark(first)).toBe(1);
+    const acked = ackApplied(first, ['a']);
+    expect(appliedMark(acked)).toBe(1);
+    const second = applyAll(appendEntry(acked, cmd(['session:s']), { id: 'b', now: NOW, serverId: 'srv' }), ['b']);
+    expect(second.applied?.map((r) => r.appliedSeq)).toEqual([2]);
+    expect(appliedMark(second)).toBe(2);
+  });
+
+  it('at the cap, evicted records leave a coverage-lost mark instead of vanishing silently', () => {
+    const base = many(APPLIED_JOURNAL_CAP + 2, (i) => (i < 2 ? 'playlist:7' : 'playlist:8'));
+    const out = applyAll(base, base.entries.map((e) => e.id));
+    expect(out.applied).toHaveLength(APPLIED_JOURNAL_CAP);
+    expect(coverageLost(out, 'srv', 'playlist:7')).toBe(true);
+    expect(coverageLost(out, 'srv', 'playlist:8')).toBe(false);
+    expect(coverageLost(out, 'other', 'playlist:7')).toBe(false);
+  });
+
+  it('a coverage mark clears only for a snapshot fetched after the eviction', () => {
+    const base = many(APPLIED_JOURNAL_CAP + 1, (i) => (i === 0 ? 'playlist:7' : 'playlist:8'));
+    const out = applyAll(base, base.entries.map((e) => e.id));
+    const mark = appliedMark(out);
+    expect(coverageLost(clearCoverage(out, 'srv', 'playlist:7', mark - 1), 'srv', 'playlist:7')).toBe(true);
+    expect(coverageLost(clearCoverage(out, 'srv', 'playlist:7', mark), 'srv', 'playlist:7')).toBe(false);
   });
 });

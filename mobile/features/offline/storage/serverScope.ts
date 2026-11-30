@@ -62,27 +62,62 @@ export const groupByServer = <M extends LegacyMeta>(meta: Readonly<Record<string
   return out;
 };
 
-const moveFile = async (files: RawFiles, serverId: string, name: string): Promise<void> => {
-  const value = await files.readFile(name).catch(() => null);
-  if (value !== null) await files.writeFile(serverScopedName(serverId, name), value);
+const sameJson = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
+
+/**
+ * Copy one legacy file under its scoped name and delete the original only
+ * once the copy reads back identical. An unreadable original is left alone
+ * (returns false) so a later run can retry; an absent one counts as moved.
+ */
+const moveFile = async (files: RawFiles, serverId: string, name: string): Promise<boolean> => {
+  let value: unknown;
+  try {
+    value = await files.readFile(name);
+  } catch {
+    return false;
+  }
+  if (value === null) return true;
+  const target = serverScopedName(serverId, name);
+  await files.writeFile(target, value);
+  const copy = await files.readFile(target).catch(() => undefined);
+  if (!sameJson(copy, value)) return false;
   await files.deleteFile(name);
+  return true;
+};
+
+/** The legacy index rebuilt for one server, unless that server already has a scoped index (a rerun). */
+const writeScopedIndex = async <M extends LegacyMeta>(
+  files: RawFiles, spec: MigrationSpec<M>, serverId: string, legacy: LegacyIndex<M>, meta: Record<string, M>,
+): Promise<void> => {
+  const name = serverScopedName(serverId, spec.indexFile);
+  const existing = await files.readFile(name).catch(() => null);
+  if (existing === null) await files.writeFile(name, spec.build(legacy.selection, meta));
+};
+
+const moveServerFiles = async <M extends LegacyMeta>(files: RawFiles, spec: MigrationSpec<M>, serverId: string, meta: Record<string, M>): Promise<boolean> => {
+  let all = true;
+  for (const [key, m] of Object.entries(meta)) {
+    for (const name of spec.filesOf(key, m)) all = (await moveFile(files, serverId, name)) && all;
+  }
+  return all;
 };
 
 /**
  * One-time move of the unscoped files (index + snapshots) into per-server
- * names. Idempotent: the legacy index is deleted last, so a crash midway
- * reruns it (missing legacy files are skipped). Returns whether it ran.
+ * names. The legacy index is deleted only when every file moved with a
+ * verified copy; otherwise it stays and the next hydrate retries the files
+ * that are left (a scoped index written by the first run is not replaced).
+ * Returns whether it ran.
  */
 export const migrateLegacy = async <M extends LegacyMeta>(files: RawFiles, spec: MigrationSpec<M>): Promise<boolean> => {
   const raw = await files.readFile(spec.indexFile).catch(() => null);
   if (raw === null) return false;
   const legacy = spec.parse(raw);
+  let complete = true;
   for (const [serverId, meta] of groupByServer(legacy.meta)) {
-    for (const [key, m] of Object.entries(meta)) {
-      for (const name of spec.filesOf(key, m)) await moveFile(files, serverId, name);
-    }
-    await files.writeFile(serverScopedName(serverId, spec.indexFile), spec.build(legacy.selection, meta));
+    complete = (await moveServerFiles(files, spec, serverId, meta)) && complete;
+    await writeScopedIndex(files, spec, serverId, legacy, meta);
   }
-  await files.deleteFile(spec.indexFile);
+  if (complete) await files.deleteFile(spec.indexFile);
   return true;
 };
