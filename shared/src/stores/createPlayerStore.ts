@@ -55,6 +55,8 @@ export interface SyncStatePayload {
   queueLength?: number;
   /** Monotonic per-broadcast sequence; late/stale broadcasts are dropped. */
   stateSeq?: number;
+  /** radio_history id of the server's open play (null when none). */
+  currentHistoryId?: number | null;
   // pruned_track_id is a broadcast-only snake_case hint (wire format), not part of the camelCase state.
   pruned_track_id?: number | null;
 }
@@ -73,6 +75,11 @@ export interface PlayerState {
   queueVersion: number;
   /** Last applied broadcast stateSeq — older (late) broadcasts are dropped. */
   lastStateSeq: number;
+  /**
+   * The server's open radio_history row, as last broadcast. Read-only mirror:
+   * the phone records it at takeover so its handback closes exactly that row.
+   */
+  currentHistoryId: number | null;
   queueIndex: number;
   trackStartedAt: number | null;
   positionMs: number;
@@ -83,7 +90,6 @@ export interface PlayerState {
   sortField: string | null;
   sortDirection: 'asc' | 'desc' | null;
   clockOffset: number;
-  scrobbledThisPlaythrough: boolean;
   thisDeviceId: string;
   thisDeviceName: string;
   /**
@@ -152,7 +158,6 @@ export interface PlayerActions {
   syncDevices: (devices: Device[]) => void;
   setPlaybackError: (error: string | null) => void;
   retryPlayback: () => void;
-  onTrackPlayed: (trackId: number, playedMs: number) => void;
   renameDevice: (name: string) => void;
   registerDevice: () => void;
   set: (partial: Partial<PlayerState>) => void;
@@ -228,6 +233,7 @@ export const createPlayerStore = (deps: PlatformDeps) => {
     queue: [],
     queueVersion: 0,
     lastStateSeq: 0,
+    currentHistoryId: null,
     queueIndex: 0,
     trackStartedAt: null,
     positionMs: 0,
@@ -238,7 +244,6 @@ export const createPlayerStore = (deps: PlatformDeps) => {
     sortField: null,
     sortDirection: null,
     clockOffset: 0,
-    scrobbledThisPlaythrough: false,
     thisDeviceId: generateDeviceIdFn(),
     thisDeviceName: getDeviceNameFn(),
     isAudioLeader: true,
@@ -361,7 +366,6 @@ export const createPlayerStore = (deps: PlatformDeps) => {
         trackStartedAt: Date.now() + state.clockOffset,
         positionMs: 0,
         isPlaying: state.isPlaying,
-        scrobbledThisPlaythrough: false,
         pendingLocalAdvance: true,
       };
     };
@@ -528,7 +532,6 @@ export const createPlayerStore = (deps: PlatformDeps) => {
               queueIndex: state.queueIndex - 1,
               positionMs: 0,
               trackStartedAt: restartedAt,
-              scrobbledThisPlaythrough: false,
             });
           }
         }
@@ -665,6 +668,10 @@ export const createPlayerStore = (deps: PlatformDeps) => {
       if (state.stateSeq != null) {
         set({ lastStateSeq: state.stateSeq });
       }
+      // Before echo suppression: a same-track broadcast can still open a new row.
+      if (state.currentHistoryId !== undefined) {
+        set({ currentHistoryId: state.currentHistoryId });
+      }
 
       // First broadcast after a local advance ends the pending window, even
       // when echo-suppression skips the rest of the sync below.
@@ -700,7 +707,6 @@ export const createPlayerStore = (deps: PlatformDeps) => {
 
       const prevTrackId = get().currentTrack?.id;
       const newTrackId = state.currentTrack?.id;
-      const scrobbledThisPlaythrough = prevTrackId === newTrackId ? get().scrobbledThisPlaythrough : false;
       const currentTrack = prevTrackId === newTrackId && prevTrackId != null
         ? get().currentTrack
         : state.currentTrack;
@@ -728,7 +734,6 @@ export const createPlayerStore = (deps: PlatformDeps) => {
         sortField,
         sortDirection,
         clockOffset,
-        scrobbledThisPlaythrough,
         isThisDeviceActive: state.activeDeviceId === get().thisDeviceId,
         currentContext: state.currentContext ?? get().currentContext,
         lastSeekAt: isRemoteSeek ? nextSeekStamp(current.lastSeekAt) : current.lastSeekAt,
@@ -764,19 +769,6 @@ export const createPlayerStore = (deps: PlatformDeps) => {
         // Preserve the play context so the queue survives the retry; a bare
         // track context would collapse the queue to this single track.
         get().play(currentTrack, currentContext ?? { type: 'track' });
-      }
-    },
-
-    onTrackPlayed: async (trackId: number, playedMs: number) => {
-      set({ scrobbledThisPlaythrough: true });
-      try {
-        await fetch(`${getApiBase()}/tracks/${trackId}/scrobble`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ played_ms: Math.round(playedMs) }),
-        });
-      } catch {
-        // Ignore scrobble errors
       }
     },
 

@@ -16,10 +16,22 @@ import { useEffect, useState } from 'react';
 import TrackPlayer from '@rntp/player';
 import { usePlayerStore, getCurrentPosition } from '../../stores/playerStore';
 import { playbackPositionSec, readsStoreClock } from '../../features/player/progress';
+import { useLocalPlayerStore } from '../../stores/localPlayer';
+import { currentTrack } from '../../features/offline/local-queue/localQueue';
+import { usePlayerView } from './usePlayerView';
+import { VIEW } from '../../features/local-player/facade';
 
 const TICK_MS = 1000;
 
+/** Local mode: the audio is always here, so RNTP is the only clock. */
+function readLocalPositionSec(): number {
+  const duration = currentTrack(useLocalPlayerStore.getState().queue)?.duration;
+  const pos = TrackPlayer.getProgress().position;
+  return duration ? Math.min(pos, duration) : pos;
+}
+
 function readPositionSec(): number {
+  if (useLocalPlayerStore.getState().ownership.owner === 'local') return readLocalPositionSec();
   const state = usePlayerStore.getState();
   const useStore = readsStoreClock(state.isThisDeviceActive, Date.now() - state.lastSeekAt);
   return playbackPositionSec({
@@ -31,9 +43,10 @@ function readPositionSec(): number {
 }
 
 export function usePlaybackPosition(): number {
-  const isThisDeviceActive = usePlayerStore((s) => s.isThisDeviceActive);
-  const isPlaying = usePlayerStore((s) => s.isPlaying);
-  const trackId = usePlayerStore((s) => s.currentTrack?.id);
+  const isThisDeviceActive = usePlayerView(VIEW.isThisDeviceActive);
+  const isPlaying = usePlayerView(VIEW.isPlaying);
+  const trackId = usePlayerView(VIEW.track)?.id;
+  const generation = useLocalPlayerStore((s) => s.ownership.generation);
   const lastSeekAt = usePlayerStore((s) => s.lastSeekAt);
   const [position, setPosition] = useState(readPositionSec);
 
@@ -44,7 +57,7 @@ export function usePlaybackPosition(): number {
     if (!isPlaying) return;
     const timer = setInterval(() => setPosition(readPositionSec()), TICK_MS);
     return () => clearInterval(timer);
-  }, [isThisDeviceActive, isPlaying, trackId, lastSeekAt]);
+  }, [isThisDeviceActive, isPlaying, trackId, lastSeekAt, generation]);
 
   return position;
 }

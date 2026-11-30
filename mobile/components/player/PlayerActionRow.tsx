@@ -11,6 +11,8 @@ import * as Haptics from 'expo-haptics';
 import { ListMusic, MonitorSpeaker } from 'lucide-react-native';
 import type { LucideIcon } from 'lucide-react-native';
 import { usePlayerStore } from '../../stores/playerStore';
+import { usePlaybackOwner } from './usePlayerView';
+import { canTransferDevice } from '../../features/local-player/facade';
 
 interface PlayerActionRowProps {
   onDevices: () => void;
@@ -20,9 +22,11 @@ interface PlayerActionRowProps {
 /** Memoized: callers pass stable (useCallback) handlers. */
 export const PlayerActionRow = memo(function PlayerActionRow({ onDevices, onQueue }: PlayerActionRowProps): ReactElement {
   const isRemote = usePlayerStore((s) => !s.isThisDeviceActive);
+  // Local mode: the phone plays on its own; there is no device to transfer to.
+  const showDevice = canTransferDevice(usePlaybackOwner());
   return (
     <View style={styles.row}>
-      <ActionButton icon={MonitorSpeaker} label="Device" testID="now-playing-devices" onPress={onDevices} highlighted={isRemote} />
+      {showDevice ? <ActionButton icon={MonitorSpeaker} label="Device" testID="now-playing-devices" onPress={onDevices} highlighted={isRemote} /> : null}
       <ActionButton icon={ListMusic} label="Queue" testID="now-playing-queue" onPress={onQueue} />
     </View>
   );

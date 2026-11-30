@@ -654,3 +654,42 @@ def test_router_reorder_and_assign_routes(
         == reordered
     )
     assert client.delete(f"{base}/{tracks[0]}").status_code == 200
+
+
+# === Active sessions across playlists (mobile Prepare offline) ===
+
+
+def test_list_active_sessions_only_active_with_playlist_name(
+    playlist: int, tracks: list[int]
+) -> None:
+    parked = bq.get_or_create_session(playlist)
+    active = bq.create_new_session(playlist, "Second pass")
+    bucket = bq.create_bucket(active["id"], "Keep", None, 0)
+    bq.assign_track_to_bucket(bucket["id"], tracks[0])
+    other = _make_playlist("Other", tracks[:2])
+    other_session = bq.get_or_create_session(other)
+    gone = _make_playlist("Gone", tracks[:1])
+    assert bq.discard_session(bq.get_or_create_session(gone)["id"])
+
+    rows = {r["id"]: r for r in bq.list_active_sessions()}
+
+    assert set(rows) == {active["id"], other_session["id"]}
+    assert parked["id"] not in rows
+    assert rows[active["id"]]["playlist_name"] == "Reposts"
+    assert rows[active["id"]]["name"] == "Second pass"
+    assert rows[active["id"]]["bucket_count"] == 1
+    assert rows[active["id"]]["assigned_count"] == 1
+
+
+def test_router_active_sessions_is_read_only(
+    client: TestClient, playlist: int
+) -> None:
+    empty = client.get("/api/buckets/sessions/active")
+    assert empty.status_code == 200
+    assert empty.json() == []  # no session was created by the read
+
+    session = bq.get_or_create_session(playlist)
+    res = client.get("/api/buckets/sessions/active")
+    assert res.status_code == 200
+    assert [r["id"] for r in res.json()] == [session["id"]]
+    assert res.json()[0]["playlist_name"] == "Reposts"

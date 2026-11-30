@@ -200,3 +200,23 @@ def select_weighted_pair(
     track_b = random.choice(similar) if similar else random.choice(candidates)
 
     return (track_a, track_b)
+
+
+RECORD_K_FACTOR = 32
+
+
+def rate_pair(
+    track_a_rating: float,
+    track_b_rating: float,
+    a_won: bool,
+    k_factor: float = RECORD_K_FACTOR,
+) -> tuple[float, float, float]:
+    """New (track_a, track_b) ratings plus the winner's gain, for one comparison.
+
+    Anything but A winning counts as B winning (the comparison endpoint's rule).
+    """
+    if a_won:
+        a_new, b_new = update_ratings(track_a_rating, track_b_rating, k_factor)
+        return a_new, b_new, a_new - track_a_rating
+    b_new, a_new = update_ratings(track_b_rating, track_a_rating, k_factor)
+    return a_new, b_new, b_new - track_b_rating

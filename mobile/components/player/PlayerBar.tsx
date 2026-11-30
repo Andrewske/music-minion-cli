@@ -27,6 +27,9 @@ import { PlaybackErrorBanner } from './PlaybackErrorBanner';
 import { DeviceSheet } from './DeviceSheet';
 import { TrackArtwork } from './TrackArtwork';
 import { usePlaybackPosition } from './usePlaybackPosition';
+import { ResumeOnServerButton } from './ResumeOnServerButton';
+import { usePlaybackOwner, usePlayerView, useTransport } from './usePlayerView';
+import { VIEW, canTransferDevice } from '../../features/local-player/facade';
 import { playerSecondLine } from '../../features/player/devices';
 import { progressFraction } from '../../features/player/progress';
 
@@ -42,7 +45,7 @@ const tap = (): void => {
  */
 export function PlayerBar(): ReactElement {
   const insets = useSafeAreaInsets();
-  const track = usePlayerStore((s) => s.currentTrack);
+  const track = usePlayerView(VIEW.track);
   const bottomPad = { paddingBottom: 8 + insets.bottom };
   return (
     <>
@@ -69,6 +72,7 @@ function ActiveBar({ track, bottomPad }: { track: Track; bottomPad: { paddingBot
           <BarControls />
         </View>
         <DeviceChip artist={track.artist} onPress={openDevices} />
+        <ResumeOnServerButton compact />
       </View>
       <FullPlayerModal visible={expanded} onClose={collapse} />
       <DeviceSheet visible={devicesOpen} onClose={closeDevices} />
@@ -142,8 +146,9 @@ const DeviceChip = memo(function DeviceChip({ artist, onPress }: { artist: strin
   const isThisDeviceActive = usePlayerStore((s) => s.isThisDeviceActive);
   const devices = usePlayerStore((s) => s.availableDevices);
   const activeDeviceId = usePlayerStore((s) => s.activeDeviceId);
+  const owner = usePlaybackOwner();
   const line = playerSecondLine({ isThisDeviceActive, artist, devices, activeDeviceId });
-  if (!line.isRemote) return null;
+  if (!line.isRemote || !canTransferDevice(owner)) return null;
   return (
     <Pressable
       testID="player-device-line"
@@ -162,12 +167,10 @@ const DeviceChip = memo(function DeviceChip({ artist, onPress }: { artist: strin
 
 /** Play/pause + next. Owns the isPlaying subscription so the bar root doesn't. */
 const BarControls = memo(function BarControls(): ReactElement {
-  const isPlaying = usePlayerStore((s) => s.isPlaying);
-  const pause = usePlayerStore((s) => s.pause);
-  const resume = usePlayerStore((s) => s.resume);
-  const next = usePlayerStore((s) => s.next);
-  const onPlayPause = (): void => { tap(); void (isPlaying ? pause() : resume()); };
-  const onNext = (): void => { tap(); void next(); };
+  const isPlaying = usePlayerView(VIEW.isPlaying);
+  const transport = useTransport();
+  const onPlayPause = (): void => { tap(); if (isPlaying) transport.pause(); else transport.play(); };
+  const onNext = (): void => { tap(); transport.next(); };
   const PlayIcon = isPlaying ? Pause : Play;
   return (
     <View style={styles.controls}>

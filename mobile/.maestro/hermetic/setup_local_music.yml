@@ -1,0 +1,54 @@
+# Setup for the offline flows: point Settings > Local music at /sdcard/Music
+# through the SAF picker (DocumentsUI on the mm_test emulator) and wait for the
+# index. Run it after a fresh install or any `clearState` (organizer_offline
+# clears state, which drops the grant):
+#
+#   maestro --device emulator-5554 test .maestro/hermetic/setup_local_music.yml
+#
+# Precondition: test audio pushed under /sdcard/Music/<library_relpath>.
+appId: com.musicminion.app
+---
+- setAirplaneMode: disabled
+- launchApp
+- extendedWaitUntil:
+    visible:
+      id: "nav-open"
+    timeout: 30000
+- runFlow:
+    file: ../subflows/nav_to.yml
+    env:
+      DEST: "settings"
+- scrollUntilVisible:
+    element:
+      id: "settings-local-music-pick"
+- tapOn:
+    id: "settings-local-music-pick"
+# DocumentsUI: open the roots drawer, pick the device's shared storage, then Music.
+- extendedWaitUntil:
+    visible:
+      text: "(?i)use this folder"
+    timeout: 20000
+# The picker may already open in Music (it remembers the last folder).
+- runFlow:
+    when:
+      notVisible:
+        text: "Files in Music"
+    commands:
+      - tapOn:
+          text: "Show roots"
+      - tapOn:
+          text: "sdk_gphone.*|Android SDK.*|Internal storage"
+      - extendedWaitUntil:
+          visible:
+            text: "Music"
+          timeout: 10000
+      - tapOn:
+          text: "Music"
+- tapOn:
+    text: "(?i)use this folder"
+- tapOn:
+    text: "(?i)allow"
+- extendedWaitUntil:
+    visible:
+      id: "settings-local-music-summary"
+    timeout: 60000

@@ -1,0 +1,152 @@
+# Offline comparisons (offline plan Phase 4c): 3 votes in airplane mode,
+# then reconnect and wait for the outbox to drain.
+#
+# WRITES DATA (3 comparisons). Snapshot backend only, like
+# organizer_sessions.yml:
+#
+#   maestro --device emulator-5554 test -e MM_HERMETIC_BACKEND=1 \
+#     .maestro/hermetic/offline_comparison.yml
+#
+# Preconditions (not automatable from Maestro, same as 11_offline_local.yml):
+#   - Settings > Local music points at /sdcard/Music (indexed) and holds files
+#     for at least 2 tracks of a prepared playlist (same relpaths as the
+#     backend's library_relpath).
+#   - That playlist is selected under Settings > Prepare offline.
+# No clearState here: it would drop the library grant and the snapshots.
+#
+# Afterwards, check the backend DB from the host, e.g.
+#   sqlite3 <snap> "SELECT COUNT(*) FROM offline_command_receipts WHERE kind='comparison.record'"
+# Run setup_local_music.yml first after a fresh install or clearState.
+appId: com.musicminion.app
+---
+- assertTrue:
+    condition: ${typeof MM_HERMETIC_BACKEND !== 'undefined' && MM_HERMETIC_BACKEND == '1'}
+    label: "Opt-in: MM_HERMETIC_BACKEND=1 (snapshot backend only)"
+- setAirplaneMode: disabled
+- launchApp
+- extendedWaitUntil:
+    visible:
+      id: "nav-open"
+    timeout: 30000
+- runFlow:
+    file: ../subflows/nav_to.yml
+    env:
+      DEST: "settings"
+- tapOn:
+    id: "settings-server-toggle"
+- copyTextFrom:
+    id: "settings-server-url"
+- assertTrue:
+    condition: ${maestro.copiedText.indexOf('http://10.0.2.2:8642/') === 0}
+    label: "App talks to the snapshot backend (http://10.0.2.2:8642/), not the live pi"
+- scrollUntilVisible:
+    element:
+      id: "settings-pending-changes"
+- assertVisible:
+    id: "settings-pending-changes"
+    text: "Pending changes \\(0\\)"
+
+# ── offline: the picker lists prepared playlists only ──────────────────
+- setAirplaneMode: enabled
+- runFlow:
+    file: ../subflows/nav_to.yml
+    env:
+      DEST: "compare"
+- extendedWaitUntil:
+    visible:
+      id: "comparison-offline-banner"
+    timeout: 90000
+- assertVisible:
+    text: ".* on device · prepared .*"
+- tapOn:
+    id: "comparison-playlist-option"
+- extendedWaitUntil:
+    visible:
+      id: "comparison-session"
+    timeout: 15000
+- assertVisible:
+    id: "comparison-session-progress"
+    text: "Offline · No votes yet"
+
+# A/B plays the local file through the local player. The card toggles: if
+# A's track is already the playing local item (11_offline_local leaves its
+# last track playing, and the takeover keeps it), the first tap pauses it, so
+# tap once more to resume.
+- tapOn:
+    id: "comparison-card-a"
+- extendedWaitUntil:
+    visible:
+      id: "comparison-card-a-playing"
+    timeout: 10000
+    optional: true
+- runFlow:
+    when:
+      notVisible:
+        id: "comparison-card-a-playing"
+    commands:
+      - tapOn:
+          id: "comparison-card-a"
+- extendedWaitUntil:
+    visible:
+      id: "comparison-card-a-playing"
+    timeout: 30000
+
+# ── 3 votes, one undo of a pending vote, one more vote ─────────────────
+- tapOn:
+    id: "vote-a"
+- extendedWaitUntil:
+    visible:
+      id: "comparison-session-progress"
+      text: "Offline · 1 vote this session"
+    timeout: 10000
+- tapOn:
+    id: "vote-b"
+- extendedWaitUntil:
+    visible:
+      id: "comparison-session-progress"
+      text: "Offline · 2 votes this session"
+    timeout: 10000
+- tapOn:
+    id: "comparison-undo"
+- extendedWaitUntil:
+    visible:
+      id: "comparison-session-progress"
+      text: "Offline · 1 vote this session"
+    timeout: 10000
+- tapOn:
+    id: "vote-b"
+- tapOn:
+    id: "vote-a"
+- extendedWaitUntil:
+    visible:
+      id: "comparison-session-progress"
+      text: "Offline · 3 votes this session"
+    timeout: 10000
+- tapOn:
+    id: "comparison-exit"
+
+# ── outbox: the 3 votes (the undone one was discarded) plus the A/B ──
+# preview plays. Previews play through the local player, which records each
+# finished play as play.record in the same outbox. Each pair change (votes
+# and the undo) ends the running preview, so expect 1-5 of them (5 seen on
+# the final combined build). The
+# exact vote count is the "3 votes this session" check above plus the
+# backend query in the header.
+- runFlow:
+    file: ../subflows/nav_to.yml
+    env:
+      DEST: "settings"
+- scrollUntilVisible:
+    element:
+      id: "settings-pending-changes"
+- assertVisible:
+    id: "settings-pending-changes"
+    text: "Pending changes \\([4-8]\\)"
+
+# ── reconnect: the outbox drains to the backend ────────────────────────
+- setAirplaneMode: disabled
+- extendedWaitUntil:
+    visible:
+      id: "settings-pending-changes"
+      text: "Pending changes \\(0\\)"
+    timeout: 120000
