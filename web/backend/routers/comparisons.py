@@ -1,4 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.concurrency import run_in_threadpool
+from loguru import logger
 
 from music_minion.domain.rating.database import (
     RankingComplete,
@@ -111,8 +113,7 @@ def _progress(playlist_id: int) -> ComparisonProgress:
 
 @router.post("/comparisons/start")
 async def start_comparison(
-    request: ComparisonRequest,
-    db=Depends(get_db)
+    request: ComparisonRequest, db=Depends(get_db)
 ) -> ComparisonResponse:
     """Start comparison mode for a playlist (stateless).
 
@@ -120,6 +121,7 @@ async def start_comparison(
     Returns current pair (None when ranking is complete) + progress.
     """
     import logging
+
     logger = logging.getLogger(__name__)
 
     try:
@@ -128,65 +130,55 @@ async def start_comparison(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        logger.exception(f"Failed to start comparison for playlist {request.playlist_id}")
+        logger.exception(
+            f"Failed to start comparison for playlist {request.playlist_id}"
+        )
         raise HTTPException(status_code=500, detail=str(e))
+
+
+def _record_sync(request: RecordComparisonRequest) -> ComparisonResponse:
+    """Record + next pair + progress. Blocking (BEGIN IMMEDIATE, up to the
+    SQLite busy timeout), so routes run it in the threadpool."""
+    try:
+        recorded = record_comparison_now(
+            request.playlist_id,
+            request.track_a_id,
+            request.track_b_id,
+            request.winner_id,
+        )
+        clear_playlist_tracks_cache()
+        return ComparisonResponse(
+            pair=_next_pair(request.playlist_id),
+            progress=_progress(request.playlist_id),
+            comparison_id=recorded.comparison_id,
+            rating_delta=recorded.rating_delta,
+        )
+    except Exception as e:
+        logger.exception(f"Failed to record comparison {request}")
+        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @router.post("/comparisons/record")
-async def record_comparison(
-    request: RecordComparisonRequest,
-    db=Depends(get_db)
-) -> ComparisonResponse:
+async def record_comparison(request: RecordComparisonRequest) -> ComparisonResponse:
     """Record a comparison result (no session_id needed).
 
-    Always playlist-based. After recording, gets next pair.
+    Always playlist-based. After recording, gets next pair. The DB work runs in
+    the threadpool; the broadcast stays on the event loop.
     """
-    import logging
-    logger = logging.getLogger(__name__)
-
-    try:
-        recorded = record_comparison_now(
-            request.playlist_id, request.track_a_id, request.track_b_id, request.winner_id
-        )
-        comparison_id, rating_delta = recorded.comparison_id, recorded.rating_delta
-        clear_playlist_tracks_cache()
-
-        next_pair = _next_pair(request.playlist_id)
-        progress = _progress(request.playlist_id)
-
-        # Broadcast update to all connected devices
-        await sync_manager.broadcast_comparison_update(
-            request.playlist_id, progress.model_dump()
-        )
-
-        return ComparisonResponse(
-            pair=next_pair,
-            progress=progress,
-            comparison_id=comparison_id,
-            rating_delta=rating_delta,
-        )
-
-    except Exception as e:
-        logger.exception("Failed to record comparison")
-        raise HTTPException(status_code=500, detail=str(e))
+    response = await run_in_threadpool(_record_sync, request)
+    await sync_manager.broadcast_comparison_update(
+        request.playlist_id, response.progress.model_dump()
+    )
+    return response
 
 
-@router.post("/comparisons/undo")
-async def undo_comparison(request: UndoComparisonRequest) -> ComparisonResponse:
-    """Delete one recorded comparison, restore both ratings, and return that pair.
-
-    409 when the comparison isn't in this playlist, a later comparison
-    involves either track, or either rating changed since (e.g. organizer
-    "Apply rating"). If a track has left the playlist, returns the next pair.
-    """
-    import logging
-    logger = logging.getLogger(__name__)
-
+def _undo_sync(request: UndoComparisonRequest) -> ComparisonResponse:
+    """Undo + the pair to show next. Blocking; run it in the threadpool."""
     try:
         undone = undo_playlist_comparison(request.playlist_id, request.comparison_id)
     except Exception as e:
         logger.exception(f"Failed to undo comparison {request}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=str(e)) from e
     if undone is None:
         raise HTTPException(
             status_code=409,
@@ -204,11 +196,22 @@ async def undo_comparison(request: UndoComparisonRequest) -> ComparisonResponse:
         )
     except ValueError:  # fewer than two tracks left in the playlist
         pair = None
-    progress = _progress(request.playlist_id)
+    return ComparisonResponse(pair=pair, progress=_progress(request.playlist_id))
+
+
+@router.post("/comparisons/undo")
+async def undo_comparison(request: UndoComparisonRequest) -> ComparisonResponse:
+    """Delete one recorded comparison, restore both ratings, and return that pair.
+
+    409 when the comparison isn't in this playlist, a later comparison
+    involves either track, or either rating changed since (e.g. organizer
+    "Apply rating"). If a track has left the playlist, returns the next pair.
+    """
+    response = await run_in_threadpool(_undo_sync, request)
     await sync_manager.broadcast_comparison_update(
-        request.playlist_id, progress.model_dump()
+        request.playlist_id, response.progress.model_dump()
     )
-    return ComparisonResponse(pair=pair, progress=progress)
+    return response
 
 
 @router.get("/comparisons/offline-snapshot")
@@ -225,7 +228,9 @@ def get_offline_comparison_snapshot(playlist_id: int) -> dict:
             "SELECT 1 FROM playlists WHERE id = ?", (playlist_id,)
         ).fetchone()
         if exists is None:
-            raise HTTPException(status_code=404, detail=f"Playlist {playlist_id} not found")
+            raise HTTPException(
+                status_code=404, detail=f"Playlist {playlist_id} not found"
+            )
         return build_comparison_snapshot(conn, playlist_id)
 
 
@@ -240,6 +245,7 @@ async def activate_comparison_mode():
     web-winner/web-archive hotkeys work correctly.
     """
     import logging
+
     log = logging.getLogger(__name__)
     log.info("activate_comparison_mode called")
 
@@ -249,7 +255,9 @@ async def activate_comparison_mode():
         log.info(f"IPC response: success={success}, message={message}")
 
         if not success:
-            raise HTTPException(status_code=500, detail=f"Failed to activate: {message}")
+            raise HTTPException(
+                status_code=500, detail=f"Failed to activate: {message}"
+            )
 
         return {"success": True}
 
@@ -276,4 +284,3 @@ async def deactivate_comparison_mode():
     except Exception:
         # Swallow errors on deactivation - not critical
         return {"success": True}
-

@@ -2,33 +2,35 @@
 
 import time
 from asyncio import Lock
-from typing import Optional, Literal
-from fastapi import APIRouter, HTTPException, Depends
-from pydantic import BaseModel, ConfigDict, Field
-from pydantic.alias_generators import to_camel
+from datetime import UTC, datetime
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException
 from loguru import logger
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic.alias_generators import to_camel
 
 from ..deps import get_db
-from ..schemas import PlayContext
+from ..player_state import (
+    PlaybackState,
+    get_queue_page,
+    get_state,
+    get_state_dict,
+    update_state,
+)
 from ..queue_manager import (
-    WINDOW_SIZE,
     REFILL_THRESHOLD,
-    initialize_queue,
+    WINDOW_SIZE,
     get_next_tracks,
+    get_unavailable_ids,
+    initialize_queue,
+    invalidate_context_cache,
+    load_queue_state,
     rebuild_queue,
     save_queue_state,
     update_queue_position,
-    load_queue_state,
-    get_unavailable_ids,
-    invalidate_context_cache,
 )
-from ..player_state import (
-    get_state,
-    get_state_dict,
-    get_queue_page,
-    update_state,
-    PlaybackState,
-)
+from ..schemas import PlayContext
 
 router = APIRouter()
 
@@ -48,6 +50,30 @@ class PlayRequest(BaseModel):
     source_device_id: str | None = None
     # Start mid-track (comparison flips keep the position across A/B)
     start_position_ms: int = Field(default=0, ge=0)
+    # Handback from the phone: the server's open play really ended when the
+    # phone took over, not now. ISO-8601 with a zero UTC offset.
+    previous_play_ended_at_utc: datetime | None = None
+    # Position the previous play had reached at that moment; caps its
+    # credited listening time.
+    previous_play_position_ms: int | None = Field(default=None, ge=0)
+    # 409 (and no state change) unless track_id can be made the current track.
+    require_exact_track: bool = False
+
+    @field_validator("previous_play_ended_at_utc", mode="before")
+    @classmethod
+    def _utc(cls, value: object) -> datetime | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("previousPlayEndedAtUtc must be an ISO-8601 string")  # noqa: TRY004
+        return _parse_utc(value)
+
+
+def _parse_utc(value: str) -> datetime:
+    """Parse ISO-8601 that carries a zero UTC offset ('Z' or +00:00)."""
+    from web.backend.offline.play import parse_utc
+
+    return parse_utc(value)
 
 
 def resolve_active_device(
@@ -122,24 +148,70 @@ class DeviceInfo(BaseModel):
 # asyncio.Lock is NOT reentrant — nothing that holds _player_lock may call
 # another helper that acquires it (update_organizer_queue,
 # prune_track_from_live_queue, and the endpoints below all acquire it at their
-# top level only; _restart_organizer_loop and _calculate_final_duration are
-# called while it is held and must not lock).
+# top level only; _restart_organizer_loop, _calculate_final_duration,
+# _close_open_play and _heal_dirty_organizer_queue are called while it is held
+# and must not lock).
 _player_lock = Lock()
 
 
-def _calculate_final_duration() -> int:
-    """Calculate total listening duration in ms (accumulated + current segment).
+# A live play never credits more than the track's length plus this slack (a
+# play left open across a phone takeover would otherwise collect hours).
+LISTEN_CAP_SLACK_MS = 10_000
 
+
+def cap_listened_ms(duration_ms: int, track: dict | None) -> int:
+    """Clamp listening time to the track's duration (+slack). Pure.
+
+    Tracks without a known duration (None/0) are not capped.
+    """
+    seconds = (track or {}).get("duration") or 0
+    if seconds <= 0:
+        return max(0, duration_ms)
+    return max(0, min(duration_ms, int(seconds * 1000) + LISTEN_CAP_SLACK_MS))
+
+
+def _calculate_final_duration(ended_at: float | None = None) -> int:
+    """Total listening ms (accumulated + current segment up to `ended_at`).
+
+    `ended_at` is epoch seconds (default now). Capped at the track's length.
     Reads player state — call while holding _player_lock.
     """
     state = get_state()
+    end = time.time() if ended_at is None else ended_at
     duration = int(state.duration_ms)
-
     if state.track_started_at:
-        elapsed = int((time.time() - state.track_started_at) * 1000)
-        duration += elapsed
+        duration += max(0, int((end - state.track_started_at) * 1000))
+    return cap_listened_ms(duration, state.current_track)
 
-    return duration
+
+def _close_open_play(
+    reason: str,
+    ended_at: datetime | None = None,
+    position_ms: int | None = None,
+) -> None:
+    """Close the open live history entry, at `ended_at` (aware UTC) if given.
+
+    A future `ended_at` is clamped to now. `position_ms` caps the credited
+    time. Call while holding _player_lock.
+    """
+    from music_minion.domain.radio.history import end_play
+
+    state = get_state()
+    if not state.current_history_id:
+        return
+    end_epoch = min(ended_at.timestamp(), time.time()) if ended_at else None
+    duration = _calculate_final_duration(end_epoch)
+    if position_ms is not None:
+        duration = min(duration, position_ms)
+    end_dt = None if end_epoch is None else datetime.fromtimestamp(end_epoch, UTC)
+    end_play(state.current_history_id, duration, reason=reason, ended_at=end_dt)
+
+
+def _live_position_ms(state: PlaybackState) -> int:
+    """Where the current track is now (position + running segment)."""
+    if not state.is_playing or not state.track_started_at:
+        return state.position_ms
+    return state.position_ms + int((time.time() - state.track_started_at) * 1000)
 
 
 def advance_queue(s: PlaybackState, conn=None) -> PlaybackState:
@@ -208,106 +280,129 @@ def get_playback_state() -> dict:
     return state_dict
 
 
+# Organizer sessions whose live queue refresh failed after a committed
+# assign/unassign. The next /next, /prev or /resume rebuilds the queue (under
+# _player_lock) while playback is still bound to that session; /play clears it.
+_dirty_organizer_sessions: set[str] = set()
+
+
+def mark_organizer_queue_dirty(session_id: str) -> None:
+    """Remember that the live queue for session_id missed a refresh."""
+    _dirty_organizer_sessions.add(session_id)
+
+
 async def update_organizer_queue(session_id: str) -> None:
     """Update playback queue if currently playing from this organizer session.
 
-    Removes assigned tracks from queue, adds unassigned tracks back,
-    and broadcasts updated state via WebSocket.
-
-    Called by buckets.py when tracks are assigned/unassigned.
-    State mutation stays encapsulated in player.py.
+    Removes assigned tracks from queue, adds unassigned tracks back, and
+    broadcasts via update_state. Called after bucket membership commits
+    (buckets.py, offline organizer commands). The bound context and the
+    session pool are read UNDER _player_lock, so a context switch while
+    waiting for the lock is never overwritten with the old session's pool.
+    A failure never raises: the queue is marked dirty and rebuilt on the
+    next player action.
     """
-    from ..queries.buckets import get_session_with_data
-    from ..queries.tracks import batch_fetch_tracks_with_metadata
-    from music_minion.core.database import get_db_connection
-
-    # Check if currently playing from this organizer session
-    state = get_state()
-    if (
-        not state.current_context
-        or state.current_context.type != "organizer"
-        or state.current_context.session_id != session_id
-    ):
-        return
-
-    # Fetch updated unassigned tracks
-    session = get_session_with_data(session_id)
-    if not session or session["status"] != "active":
-        return
-
-    new_unassigned_set = set(session["unassigned_track_ids"])
-
     # Organizer pool changed — cached resolved context ids are stale.
     invalidate_context_cache()
-
     async with _player_lock:
-        state = get_state()
-        current_queue = state.queue
-        current_track_id = (
-            state.current_track.get("id") if state.current_track else None
+        await _refresh_organizer_queue_or_mark(session_id)
+
+
+async def _refresh_organizer_queue_or_mark(session_id: str) -> None:
+    """Refresh under the (already held) lock; on failure mark dirty and log."""
+    try:
+        await _refresh_organizer_queue_locked(session_id)
+    except Exception:  # noqa: BLE001 - post-commit work must never fail the caller
+        mark_organizer_queue_dirty(session_id)
+        logger.exception(
+            f"Organizer queue refresh failed for session {session_id}; "
+            "marked dirty, next player action rebuilds it"
         )
 
-        # Drop dead upstream tracks so they never resurface as the "next" track
-        with get_db_connection() as db_conn:
-            dead_ids = get_unavailable_ids(
-                [t["id"] for t in current_queue] + list(new_unassigned_set), db_conn
-            )
 
-        # Filter queue to only include unassigned, still-available tracks
-        updated_queue = [
-            track
-            for track in current_queue
-            if track["id"] in new_unassigned_set and track["id"] not in dead_ids
-        ]
+async def _heal_dirty_organizer_queue() -> None:
+    """Retry a failed organizer refresh for the bound session. Holds no lock
+    itself — call while holding _player_lock."""
+    context = get_state().current_context
+    if context is None or context.type != "organizer":
+        return
+    if context.session_id in _dirty_organizer_sessions:
+        await _refresh_organizer_queue_or_mark(context.session_id)
 
-        # Detect newly unassigned tracks and append them
-        current_queue_ids = {t["id"] for t in current_queue}
-        newly_unassigned_ids = [
-            tid
-            for tid in new_unassigned_set
-            if tid not in current_queue_ids and tid not in dead_ids
-        ]
 
-        if newly_unassigned_ids:
-            with get_db_connection() as db_conn:
-                newly_unassigned_tracks = batch_fetch_tracks_with_metadata(
-                    newly_unassigned_ids, db_conn
-                )
-                updated_queue.extend(newly_unassigned_tracks)
+async def _refresh_organizer_queue_locked(session_id: str) -> None:
+    """Rebuild the upcoming organizer queue from committed state.
 
-        # Recalculate queue index
-        new_index = state.queue_index
-        if current_track_id:
-            try:
-                new_index = next(
-                    i
-                    for i, t in enumerate(updated_queue)
-                    if t["id"] == current_track_id
-                )
-            except StopIteration:
-                # Current track filtered out (just assigned). Find first forward survivor
-                # so the next skip lands on the natural successor instead of jumping to start.
-                updated_ids = {t["id"] for t in updated_queue}
-                forward_ids = [t["id"] for t in current_queue[state.queue_index + 1 :]]
-                target_id = next(
-                    (tid for tid in forward_ids if tid in updated_ids), None
-                )
-                if target_id is not None:
-                    new_index = next(
-                        i for i, t in enumerate(updated_queue) if t["id"] == target_id
-                    )
-                else:
-                    new_index = len(updated_queue)
-                logger.info(
-                    f"Current track {current_track_id} assigned; "
-                    f"new queue_index={new_index} (target forward={target_id})"
-                )
+    Caller holds _player_lock. No-op (and the dirty flag is dropped) when
+    playback is no longer bound to session_id or the session isn't active.
+    """
+    from ..queries.buckets import get_session_with_data
 
-        await update_state({"queue": tuple(updated_queue), "queue_index": new_index})
-
+    if not _bound_to_session(get_state().current_context, session_id):
+        _dirty_organizer_sessions.discard(session_id)
+        return
+    session = get_session_with_data(session_id)
+    if not session or session["status"] != "active":
+        _dirty_organizer_sessions.discard(session_id)
+        return
+    updated_queue, new_index = _organizer_queue_from_pool(
+        get_state(), set(session["unassigned_track_ids"])
+    )
+    await update_state({"queue": tuple(updated_queue), "queue_index": new_index})
+    _dirty_organizer_sessions.discard(session_id)
     logger.info(
         f"Updated organizer queue: {len(updated_queue)} unassigned tracks remaining"
     )
+
+
+def _organizer_queue_from_pool(
+    state: PlaybackState, unassigned: set[int]
+) -> tuple[list[dict], int]:
+    """New queue (unassigned, alive tracks) and cursor; keeps the current track."""
+    from music_minion.core.database import get_db_connection
+
+    from ..queries.tracks import batch_fetch_tracks_with_metadata
+
+    current_queue = state.queue
+    with get_db_connection() as db_conn:
+        dead_ids = get_unavailable_ids(
+            [t["id"] for t in current_queue] + list(unassigned), db_conn
+        )
+        updated_queue = [
+            t
+            for t in current_queue
+            if t["id"] in unassigned and t["id"] not in dead_ids
+        ]
+        current_ids = {t["id"] for t in current_queue}
+        newly = [tid for tid in unassigned if tid not in current_ids | dead_ids]
+        if newly:
+            updated_queue.extend(batch_fetch_tracks_with_metadata(newly, db_conn))
+    return updated_queue, _organizer_cursor(state, updated_queue)
+
+
+def _organizer_cursor(state: PlaybackState, updated_queue: list[dict]) -> int:
+    """Cursor after a pool change: the current track, else its next survivor."""
+    current_id = state.current_track.get("id") if state.current_track else None
+    if not current_id:
+        return state.queue_index
+    index = find_track_index(updated_queue, current_id)
+    if index is not None:
+        return index
+    # Current track filtered out (just assigned): land on the first forward
+    # survivor so the next skip is the natural successor, not the start.
+    updated_ids = {t["id"] for t in updated_queue}
+    forward = [t["id"] for t in state.queue[state.queue_index + 1 :]]
+    target_id = next((tid for tid in forward if tid in updated_ids), None)
+    new_index = (
+        len(updated_queue)
+        if target_id is None
+        else find_track_index(updated_queue, target_id)
+    )
+    logger.info(
+        f"Current track {current_id} assigned; new queue_index={new_index} "
+        f"(target forward={target_id})"
+    )
+    return new_index
 
 
 def _bound_to_session(context: PlayContext | None, session_id: str) -> bool:
@@ -430,9 +525,7 @@ async def prune_track_from_live_queue(track_id: int) -> None:
                 except StopIteration:
                     pass
 
-            return ns.model_copy(
-                update={"queue": new_queue, "queue_index": new_index}
-            )
+            return ns.model_copy(update={"queue": new_queue, "queue_index": new_index})
 
         with get_db_connection() as conn:
             await update_state(
@@ -459,8 +552,8 @@ async def rebind_organizer(request: RebindOrganizerRequest, db=Depends(get_db)) 
 @router.post("/play")
 async def play(request: PlayRequest, db=Depends(get_db)):
     """Initialize queue and start playback."""
-    from ..sync_manager import sync_manager
     from ..queries.tracks import batch_fetch_tracks_with_metadata
+    from ..sync_manager import sync_manager
 
     logger.info(f"Play request: track_id={request.track_id}, context={request.context}")
 
@@ -494,28 +587,27 @@ async def play(request: PlayRequest, db=Depends(get_db)):
     # 2. Fetch full track metadata
     queue_tracks = batch_fetch_tracks_with_metadata(queue_ids, db, preserve_order=True)
 
+    # 3. Find requested track in queue
+    queue_index = find_track_index(queue_tracks, request.track_id)
+    if queue_index is None and request.require_exact_track:
+        _raise_track_not_playable(request.track_id, len(queue_tracks))
     if not queue_tracks:
         raise HTTPException(400, "No tracks in queue")
-
-    # 3. Find requested track in queue
-    queue_index = 0
-    for i, track in enumerate(queue_tracks):
-        if track["id"] == request.track_id:
-            queue_index = i
-            break
+    queue_index = queue_index or 0
 
     active_device_id = resolve_active_device(
         request.target_device_id, request.source_device_id, sync_manager.devices
     )
 
     async with _player_lock:
-        # 4. End previous history entry if exists
-        state = get_state()
-        if state.current_history_id:
-            from music_minion.domain.radio.history import end_play
-
-            final_duration = _calculate_final_duration()
-            end_play(state.current_history_id, final_duration, reason="new_play")
+        # 4. End previous history entry (at the handback time, if given)
+        _close_open_play(
+            "new_play",
+            ended_at=request.previous_play_ended_at_utc,
+            position_ms=request.previous_play_position_ms,
+        )
+        if request.context.type == "organizer":
+            _dirty_organizer_sessions.discard(request.context.session_id)
 
         # 5. Start new history entry
         from music_minion.domain.radio.history import start_play
@@ -564,7 +656,34 @@ async def play(request: PlayRequest, db=Depends(get_db)):
         "queue": queue_tracks,
         "queue_index": queue_index,
         "active_device_id": active_device_id,
+        "current_track_id": queue_tracks[queue_index]["id"],
+        "position_ms": request.start_position_ms,
     }
+
+
+def find_track_index(queue_tracks: list[dict], track_id: int) -> int | None:
+    """Index of track_id in the queue, or None. Pure."""
+    return next((i for i, t in enumerate(queue_tracks) if t["id"] == track_id), None)
+
+
+def _raise_track_not_playable(track_id: int, window_len: int) -> None:
+    """409 for requireExactTrack: nothing changed; report what IS playing."""
+    state = get_state()
+    current_id = state.current_track["id"] if state.current_track else None
+    raise HTTPException(
+        409,
+        {
+            "error": "track_not_in_queue",
+            "message": (
+                f"track {track_id} is not in the rebuilt queue window "
+                f"({window_len} tracks): unavailable, filtered out, or past the "
+                "window. Playback was not changed."
+            ),
+            "track_id": track_id,
+            "current_track_id": current_id,
+            "position_ms": _live_position_ms(state),
+        },
+    )
 
 
 @router.post("/pause")
@@ -606,6 +725,7 @@ async def resume(request: ResumeRequest | None = None):
     from ..sync_manager import sync_manager
 
     async with _player_lock:
+        await _heal_dirty_organizer_queue()
         state = get_state()
 
         if state.is_playing:
@@ -642,8 +762,9 @@ async def _restart_organizer_loop(db) -> None:
     Caller must hold _player_lock (asyncio.Lock is not reentrant — do NOT
     acquire it here).
     """
-    from ..queries.tracks import batch_fetch_tracks_with_metadata
     from music_minion.domain.radio.history import start_play
+
+    from ..queries.tracks import batch_fetch_tracks_with_metadata
 
     state = get_state()
     new_queue_ids = initialize_queue(
@@ -693,16 +814,13 @@ async def next_track(reason: str = "skip", db=Depends(get_db)):
     async with _player_lock:
         from ..queries.tracks import batch_fetch_tracks_with_metadata
 
+        await _heal_dirty_organizer_queue()
         state = get_state()
         if not state.queue:
             raise HTTPException(400, "No queue")
 
         # Close current history entry
-        if state.current_history_id:
-            from music_minion.domain.radio.history import end_play
-
-            final_duration = _calculate_final_duration()
-            end_play(state.current_history_id, final_duration, reason=reason)
+        _close_open_play(reason)
 
         # Reuse the request-scoped conn for the dead-track check inside advance.
         await update_state(lambda s: advance_queue(s, db))
@@ -793,6 +911,7 @@ async def next_track(reason: str = "skip", db=Depends(get_db)):
 async def prev_track():
     """Go to previous track."""
     async with _player_lock:
+        await _heal_dirty_organizer_queue()
         state = get_state()
 
         if not state.queue:
@@ -813,11 +932,7 @@ async def prev_track():
             # Only update history if actually changing tracks
             if new_index != state.queue_index:
                 # Close current history entry
-                if state.current_history_id:
-                    from music_minion.domain.radio.history import end_play
-
-                    final_duration = _calculate_final_duration()
-                    end_play(state.current_history_id, final_duration, reason="prev")
+                _close_open_play("prev")
 
                 # Start new history entry
                 from music_minion.domain.radio.history import start_play
@@ -1050,6 +1165,7 @@ async def get_devices():
 async def restore_player_queue_state():
     """Restore queue state from database. Called by main app startup handler."""
     from music_minion.core.database import get_db_connection
+
     from ..queries.tracks import batch_fetch_tracks_with_metadata
 
     try:

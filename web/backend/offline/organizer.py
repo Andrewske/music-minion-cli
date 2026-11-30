@@ -29,7 +29,10 @@ from web.backend.queries.buckets import (
     insert_bucket_track,
     remove_bucket_track,
 )
-from web.backend.routers.player import update_organizer_queue
+from web.backend.routers.player import (
+    mark_organizer_queue_dirty,
+    update_organizer_queue,
+)
 
 Membership = Literal["present", "absent"]
 
@@ -114,7 +117,10 @@ def refresh_live_queue(session_id: str) -> None:
     loop and waits for it. update_organizer_queue takes the player lock and
     keeps the current track playing; it only rewrites the upcoming queue.
     Outside a worker thread (scripts, direct engine calls) there is no live
-    player to refresh, so that case is logged and skipped.
+    player to refresh, so that case is logged and skipped. update_organizer_queue
+    marks the queue dirty on its own failures; if scheduling itself fails the
+    mark happens here, so the next player action rebuilds it (a replayed
+    receipt carries no side effects, so this is the only retry).
     """
     try:
         from_thread.run(update_organizer_queue, session_id)
@@ -122,6 +128,12 @@ def refresh_live_queue(session_id: str) -> None:
         logger.warning(
             f"offline organizer: no event loop, live queue for session "
             f"{session_id} not refreshed"
+        )
+    except Exception:  # noqa: BLE001 - post-commit; must stay recoverable
+        mark_organizer_queue_dirty(session_id)
+        logger.exception(
+            f"offline organizer: live queue refresh for session {session_id} "
+            "failed; marked dirty"
         )
 
 
