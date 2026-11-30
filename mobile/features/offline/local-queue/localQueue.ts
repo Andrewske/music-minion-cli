@@ -163,6 +163,22 @@ export const appendTracks = (queue: LocalQueue, added: readonly Track[]): QueueS
   return queue.ended ? playAt(grown, queue.index + 1) : { queue: grown, effect: { type: 'none' } };
 };
 
+/**
+ * Replace what plays after the current track with `pool` (organizer: the
+ * session's unassigned tracks). History and the current track stay; upcoming
+ * tracks keep their order when still in the pool, pool tracks not queued yet
+ * go last. The current track never changes, so nothing restarts.
+ */
+export const syncUpcoming = (queue: LocalQueue, pool: readonly Track[]): LocalQueue => {
+  const head = queue.tracks.slice(0, queue.index + 1);
+  const current = currentTrack(queue);
+  const poolIds = new Set(pool.map((t) => t.id));
+  const kept = queue.tracks.slice(queue.index + 1).filter((t) => poolIds.has(t.id));
+  const queued = new Set([...kept.map((t) => t.id), ...(current ? [current.id] : [])]);
+  const added = pool.filter((t) => !queued.has(t.id));
+  return { ...queue, tracks: [...head, ...kept, ...added] };
+};
+
 export const setRepeat = (queue: LocalQueue, repeat: RepeatMode): LocalQueue => ({ ...queue, repeat });
 
 /** Cycles off -> all -> one -> off, like the lockscreen repeat button. */

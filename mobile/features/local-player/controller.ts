@@ -9,7 +9,7 @@
 import type { PlayContext, PlayerStore, Track } from '@music-minion/shared';
 import { applyIfCurrent } from './ownership';
 import { parseItemId } from './mediaIds';
-import { handbackSnapshot, releaseToServer, startLocal, takeOver } from './localDriver';
+import { handbackSnapshot, releaseToServer, replaceUpcoming, startLocal, takeOver } from './localDriver';
 import type { Handback, LocalDriverDeps } from './localDriver';
 import type { ConnectivityPort, PreparedPlaylistsPort } from './seams';
 
@@ -133,5 +133,48 @@ export async function resumeOnServer(deps: ControllerDeps): Promise<boolean> {
   adoptServerState(deps, handback, context);
   deps.markServerLoaded(handback.track.id);
   await releaseToServer(deps.driver);
+  return true;
+}
+
+export interface OrganizerPlayInput {
+  readonly sessionId: string;
+  readonly playlistId: number;
+  /** Unassigned tracks: all of them online, only on-device ones offline. */
+  readonly pool: readonly Track[];
+  readonly startTrackId: number | null;
+}
+
+export const organizerContext = (input: OrganizerPlayInput): PlayContext => ({
+  type: 'organizer', session_id: input.sessionId, playlist_id: input.playlistId, shuffle: true,
+});
+
+/**
+ * Play a session's unassigned pool. Reachable: the server's organizer loop
+ * (it recomputes the queue on every assign). Offline: a shuffled local queue
+ * over the pool, kept in step by `syncOrganizerQueue`.
+ */
+export async function playOrganizer(deps: ControllerDeps, input: OrganizerPlayInput): Promise<boolean> {
+  const start = input.pool.find((t) => t.id === input.startTrackId) ?? input.pool[0];
+  if (!start) return false;
+  const context = organizerContext(input);
+  if (deps.connectivity.isApiReachable()) {
+    if (ownershipOf(deps).owner === 'local') await releaseToServer(deps.driver);
+    await deps.server.getState().play(start, context);
+    return true;
+  }
+  await startLocal(deps.driver, { tracks: input.pool, startTrackId: start.id, shuffle: true, context });
+  return true;
+}
+
+/** True when local playback is this session's organizer queue. */
+export const isLocalOrganizerFor = (deps: ControllerDeps, sessionId: string): boolean => {
+  const s = deps.driver.store.getState();
+  return s.ownership.owner === 'local' && s.context?.type === 'organizer' && s.context.session_id === sessionId;
+};
+
+/** After an assign/unassign: the local organizer queue follows the projected pool. */
+export function syncOrganizerQueue(deps: ControllerDeps, sessionId: string, pool: readonly Track[]): boolean {
+  if (!isLocalOrganizerFor(deps, sessionId)) return false;
+  replaceUpcoming(deps.driver, pool);
   return true;
 }

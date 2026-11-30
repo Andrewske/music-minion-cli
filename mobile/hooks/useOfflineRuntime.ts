@@ -5,7 +5,8 @@
  *   WebSocket status into the connectivity store;
  * - points React Query's onlineManager at apiReachable (not NetInfo);
  * - drains the outbox on start, on offline -> online, and on foreground;
- * - refreshes the prepared snapshots on start and on reconnect.
+ * - refreshes the prepared snapshots (playlists + organizer sessions) on
+ *   start and on reconnect.
  */
 import { useEffect } from 'react';
 import { AppState } from 'react-native';
@@ -19,7 +20,8 @@ import {
   type ProbeResult,
   type WsStatus,
 } from '../features/offline/connectivity/connectivity';
-import { outboxService, useConnectivityStore, useSnapshotStore } from '../stores/offlineStores';
+import { settledOps } from '../features/offline/organizer/projection';
+import { outboxService, useConnectivityStore, useOrganizerSnapshotStore, useOutboxStore, useSnapshotStore } from '../stores/offlineStores';
 
 const PROBE_TIMEOUT_MS = 5000;
 
@@ -67,10 +69,19 @@ function bindOnlineManager(): void {
 function onReconnect(): void {
   void outboxService.drain(true);
   void useSnapshotStore.getState().refresh();
+  void useOrganizerSnapshotStore.getState().refresh();
+}
+
+/** Applied organizer commands leave the outbox: fold them into the prepared sessions. */
+function foldSettledOrganizerOps(): () => void {
+  return useOutboxStore.subscribe((next, prev) => {
+    const ops = settledOps(prev.log, next.log, null);
+    if (ops.length > 0) void useOrganizerSnapshotStore.getState().foldSettled(ops);
+  });
 }
 
 async function startUp(): Promise<void> {
-  await Promise.all([useConnectivityStore.getState().hydrate(), useSnapshotStore.getState().hydrate(), outboxService.reload()]);
+  await Promise.all([useConnectivityStore.getState().hydrate(), useSnapshotStore.getState().hydrate(), useOrganizerSnapshotStore.getState().hydrate(), outboxService.reload()]);
   void outboxService.drain();
 }
 
@@ -78,9 +89,11 @@ export function useOfflineRuntime(serverUrl: string | null, wsStatus: WsStatus):
   useEffect(() => {
     bindOnlineManager();
     void startUp();
-    return useConnectivityStore.subscribe((next, prev) => {
+    const unfold = foldSettledOrganizerOps();
+    const unsub = useConnectivityStore.subscribe((next, prev) => {
       if (becameReachable(prev, next)) onReconnect();
     });
+    return () => { unfold(); unsub(); };
   }, []);
 
   useEffect(() => {

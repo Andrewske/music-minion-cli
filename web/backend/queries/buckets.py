@@ -152,6 +152,34 @@ def list_sessions(playlist_id: int) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
+def list_active_sessions() -> list[dict[str, Any]]:
+    """Every playlist's active session with its playlist name, newest-opened first.
+
+    Read-only: feeds the mobile "Prepare offline" list (offline assign only
+    applies to active sessions). Counts follow list_sessions.
+    """
+    with get_db_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT s.id, s.playlist_id, p.name AS playlist_name, s.name,
+                   s.last_opened_at,
+                   (SELECT COUNT(*) FROM buckets b WHERE b.session_id = s.id)
+                       AS bucket_count,
+                   (SELECT COUNT(DISTINCT bt.track_id)
+                    FROM bucket_tracks bt
+                    JOIN buckets b ON bt.bucket_id = b.id
+                    JOIN playlist_tracks pt
+                      ON pt.track_id = bt.track_id AND pt.playlist_id = s.playlist_id
+                    WHERE b.session_id = s.id) AS assigned_count
+            FROM bucket_sessions s
+            JOIN playlists p ON p.id = s.playlist_id
+            WHERE s.status = 'active'
+            ORDER BY s.last_opened_at DESC, s.rowid DESC
+            """
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def create_new_session(playlist_id: int, name: str | None) -> dict[str, Any]:
     """Park the current active session and start an empty one.
 
