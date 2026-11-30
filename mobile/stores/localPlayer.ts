@@ -1,0 +1,115 @@
+/**
+ * App instance of the local player: store, driver deps and controller,
+ * wired to RNTP, expo-file-system and the seam adapters.
+ *
+ * SEAMS (feat/offline-data-layer): swap `connectivity`, `prepared` and
+ * `outbox.enqueue` below for the real connectivity store, prepared playlist
+ * snapshots and file-backed outbox. Nothing else changes.
+ */
+import TrackPlayer from '@rntp/player';
+import { getDefaultApiClient } from '@music-minion/shared';
+import type { PlayContext, Track } from '@music-minion/shared';
+import { createLocalPlayerStore } from '../features/local-player/localPlayerStore';
+import {
+  handleLocalEvent, localNext, localPause, localPlay, localPrev, restoreLocal, seekLocal, toggleLocalShuffle,
+} from '../features/local-player/localDriver';
+import type { LocalDriverDeps } from '../features/local-player/localDriver';
+import { maybeTakeOver, playTracks, resumeOnServer, watchConnectivity } from '../features/local-player/controller';
+import type { ControllerDeps, PlayRequestBody } from '../features/local-player/controller';
+import type { TransportActions } from '../features/local-player/facade';
+import { createMemoryOutbox, createWsConnectivity, noPreparedPlaylists } from '../features/local-player/tempAdapters';
+import { expoFileStore } from '../features/local-player/fileStore';
+import { dropFailedLocalFile, resolvePlaybackUri, resolveStreamSource } from '../services/playbackSource';
+import { usePlayerStore } from './playerStore';
+import { useLocalLibraryStore } from './localLibraryStore';
+
+// ── seams (temporary adapters) ───────────────────────────────────────────
+export const connectivity = createWsConnectivity();
+export const outbox = createMemoryOutbox();
+const prepared = noPreparedPlaylists;
+
+export const useLocalPlayerStore = createLocalPlayerStore();
+
+const isApiReachable = (): boolean => connectivity.isApiReachable();
+
+export const localDeps: LocalDriverDeps = {
+  store: useLocalPlayerStore,
+  rntp: TrackPlayer,
+  resolve: resolvePlaybackUri,
+  streamSource: resolveStreamSource,
+  dropLocalFile: dropFailedLocalFile,
+  isApiReachable,
+  enqueueCommand: outbox.enqueue,
+  files: expoFileStore,
+  now: () => Date.now(),
+  newId: () => crypto.randomUUID(),
+  rng: Math.random,
+};
+
+async function postPlay(body: PlayRequestBody): Promise<boolean> {
+  try {
+    const res = await fetch(`${getDefaultApiClient().getBaseUrl()}/player/play`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+let serverLoadedOverride: number | null = null;
+
+/** The engine picks this up as its "already loaded" track on the next owner switch. */
+export function takeServerLoadedOverride(): number | null {
+  const id = serverLoadedOverride;
+  serverLoadedOverride = null;
+  return id;
+}
+
+export const controllerDeps: ControllerDeps = {
+  driver: localDeps,
+  server: usePlayerStore,
+  connectivity,
+  prepared,
+  activeMediaId: () => TrackPlayer.getActiveMediaItem()?.mediaId ?? null,
+  postPlay,
+  markServerLoaded: (trackId) => { serverLoadedOverride = trackId; },
+};
+
+export const localOwnsPlayback = (): boolean => useLocalPlayerStore.getState().ownership.owner === 'local';
+
+export const localTransport: TransportActions = {
+  play: () => localPlay(localDeps),
+  pause: () => localPause(localDeps),
+  next: () => void localNext(localDeps),
+  prev: () => void localPrev(localDeps),
+  seekMs: (ms) => seekLocal(localDeps, ms),
+  toggleShuffle: () => toggleLocalShuffle(localDeps),
+};
+
+export const handleLocalPlaybackEvent = (event: Parameters<typeof handleLocalEvent>[1]): Promise<void> =>
+  handleLocalEvent(localDeps, event);
+
+export const playFromContext = (track: Track, context: PlayContext, visible: readonly Track[]): Promise<void> =>
+  playTracks(controllerDeps, track, context, visible);
+
+export const resumePlaybackOnServer = (): Promise<boolean> => resumeOnServer(controllerDeps);
+
+let initPromise: Promise<void> | null = null;
+
+/**
+ * Cold start: load the local file index first (restored items must resolve
+ * to on-device files, not stream URLs), then restore the local queue and
+ * start watching reachability. Memoized.
+ */
+export function initLocalPlayer(): Promise<void> {
+  initPromise ??= (async (): Promise<void> => {
+    await useLocalLibraryStore.getState().hydrate().catch(() => undefined);
+    await restoreLocal(localDeps).catch(() => useLocalPlayerStore.setState({ restored: true }));
+    watchConnectivity(controllerDeps);
+    if (!isApiReachable()) void maybeTakeOver(controllerDeps);
+  })();
+  return initPromise;
+}

@@ -1,14 +1,15 @@
-import { useEffect, useRef } from 'react';
-import TrackPlayer, { PlayerCommand } from '@rntp/player';
-import { usePlayerStore, getCurrentPosition } from '../stores/playerStore';
+import { useEffect } from 'react';
+import TrackPlayer from '@rntp/player';
 import { getDefaultApiClient } from '@music-minion/shared';
+import type { PlayerStore } from '@music-minion/shared';
+import { usePlayerStore } from '../stores/playerStore';
+import { initLocalPlayer, takeServerLoadedOverride, useLocalPlayerStore } from '../stores/localPlayer';
 import { resolvePlaybackUri } from '../services/playbackSource';
-import {
-  registerForegroundPlaybackListeners,
-  resetRetryTracking,
-} from '../services/playbackEvents';
-
-let isSetup = false;
+import { registerForegroundPlaybackListeners, resetRetryTracking } from '../services/playbackEvents';
+import { isPlayerSetup, setupPlayerOnce } from '../services/playerSetup';
+import { ALL_CHANGES, OWNER_CHANGES, diffServer, syncServer } from '../features/local-player/serverDriver';
+import type { ServerChanges, ServerDriverDeps } from '../features/local-player/serverDriver';
+import type { LocalPlayerState } from '../features/local-player/localPlayerStore';
 
 /**
  * Backend artwork URL for a track. Mirrors getStreamUrl: baseUrl already
@@ -18,127 +19,58 @@ function getArtworkUrl(trackId: number): string {
   return `${getDefaultApiClient().getBaseUrl()}/tracks/${trackId}/artwork`;
 }
 
-function setupPlayer(): void {
-  if (isSetup) return;
-  try {
-    TrackPlayer.setupPlayer({
-      contentType: 'music',
-      // RNTP 5.1+ defaults this to true: ICY/ID3 stream tags overwrite the
-      // media item's title/artist on the lockscreen. Our DB metadata is the
-      // cleaned source of truth, so keep 5.0's behaviour.
-      autoUpdateMetadataFromStream: false,
-      // cacheMaxSizeBytes stays unset: when set, 5.13 routes every non-live
-      // item (local files included) through CacheDataSource.
-    });
-    TrackPlayer.setCommands({
-      capabilities: [
-        PlayerCommand.PlayPause,
-        PlayerCommand.Next,
-        PlayerCommand.Previous,
-        PlayerCommand.Seek,
-        PlayerCommand.Stop,
-      ],
-      handling: 'native',
-    });
-    isSetup = true;
-  } catch {
-    isSetup = true;
-  }
+/** Server mode drives RNTP only while it owns playback, after the local restore. */
+const serverDrives = (): boolean => {
+  const local = useLocalPlayerStore.getState();
+  return isPlayerSetup() && local.restored && local.ownership.owner === 'server';
+};
+
+const serverDeps: ServerDriverDeps = {
+  rntp: TrackPlayer,
+  resolveUrl: (track) => resolvePlaybackUri(track).url,
+  artworkUrl: getArtworkUrl,
+  resetRetry: resetRetryTracking,
+  serverDrives,
+};
+
+const ownerKey = (s: LocalPlayerState): string => `${s.ownership.owner}:${s.ownership.generation}:${s.restored}`;
+
+/** Subscribe the server driver to the player store; owner switches force a resync. */
+function subscribeServerDriver(): () => void {
+  let loaded: number | null = null;
+  const run = (state: PlayerStore, changes: ServerChanges): void => {
+    loaded = syncServer(serverDeps, state, changes, loaded);
+  };
+  run(usePlayerStore.getState(), ALL_CHANGES);
+  const unsubServer = usePlayerStore.subscribe((next, prev) => run(next, diffServer(prev, next)));
+  const unsubLocal = useLocalPlayerStore.subscribe((next, prev) => {
+    if (ownerKey(next) === ownerKey(prev) || next.ownership.owner !== 'server') return;
+    // Handback keeps the native item playing: treat it as loaded. Otherwise reload.
+    loaded = takeServerLoadedOverride();
+    run(usePlayerStore.getState(), OWNER_CHANGES);
+  });
+  return () => { unsubServer(); unsubLocal(); };
 }
 
 /**
- * Drives RNTP from the player store: load, play/pause, volume and seeks. Mount it ONCE, via <PlaybackEngine /> (renders null).
+ * The single RNTP driver. Mount it ONCE, via <PlaybackEngine /> (renders null).
  *
- * It subscribes to the whole store, so it must not live in a component that
- * renders UI: every store change would re-render that tree. It also holds no
- * position state. UI reads position through usePlaybackPosition in leaf
- * components only. (Before, this hook was usePlayer(): it polled RNTP at 4Hz
- * and was called by PlayerBar and NowPlaying, so both re-rendered their whole
- * trees 4x a second, paused or not. A second mount in NowPlaying also had its
- * own lastLoadedTrackIdRef and re-ran setMediaItem when the player opened.)
+ * Server mode (unchanged behaviour): load, play/pause, volume and seeks follow
+ * the shared player store, one setMediaItem per track (serverDriver.ts).
+ * Local mode: the local driver owns RNTP's native queue (localDriver.ts); it
+ * is driven by UI actions, remote handlers and native events, so nothing
+ * here subscribes to it except the ownership switch.
+ *
+ * Subscriptions instead of effects: store changes don't re-render anything.
+ * Position is read by leaf components (usePlaybackPosition), never here.
  */
 export function usePlaybackEngine(): void {
-  const store = usePlayerStore();
-  const lastLoadedTrackIdRef = useRef<number | null>(null);
-
   useEffect(() => {
-    setupPlayer();
+    setupPlayerOnce();
     // End/error handling lives in services/playbackEvents.ts (shared with the
     // background headless handler); registration is module-guarded.
     registerForegroundPlaybackListeners();
+    void initLocalPlayer();
+    return subscribeServerDriver();
   }, []);
-
-  // Load track into RNTP when currentTrack changes and this device is active
-  useEffect(() => {
-    if (!store.isThisDeviceActive || !store.currentTrack) return;
-    if (!isSetup) return;
-    if (lastLoadedTrackIdRef.current === store.currentTrack.id) return;
-
-    const track = store.currentTrack;
-    lastLoadedTrackIdRef.current = track.id;
-    // New playthrough — this track gets one in-place retry before skip
-    resetRetryTracking();
-
-    const loadTrack = (): void => {
-      try {
-        TrackPlayer.setMediaItem({
-          mediaId: track.id.toString(),
-          url: resolvePlaybackUri(track).url,
-          title: track.title,
-          artist: track.artist ?? 'Unknown Artist',
-          duration: track.duration,
-          artworkUrl: getArtworkUrl(track.id),
-        });
-
-        const pos = getCurrentPosition(store) / 1000;
-        if (pos > 1) {
-          TrackPlayer.seekTo(pos);
-        }
-
-        if (store.isPlaying) {
-          TrackPlayer.play();
-        }
-      } catch (err) {
-        store.setPlaybackError(
-          err instanceof Error ? err.message : 'Failed to load track'
-        );
-      }
-    };
-
-    loadTrack();
-  }, [store.currentTrack?.id, store.isThisDeviceActive]);
-
-  // Play/pause sync
-  useEffect(() => {
-    if (!store.isThisDeviceActive || !store.currentTrack || !isSetup) return;
-
-    if (store.isPlaying) {
-      TrackPlayer.play();
-    } else {
-      TrackPlayer.pause();
-    }
-  }, [store.isPlaying, store.isThisDeviceActive]);
-
-  // Pause when device becomes inactive
-  useEffect(() => {
-    if (!store.isThisDeviceActive && isSetup) {
-      TrackPlayer.pause();
-    }
-  }, [store.isThisDeviceActive]);
-
-  // Sync store volume/mute to RNTP (setVolume range is 0.0-1.0, same as store)
-  useEffect(() => {
-    if (!isSetup) return;
-    TrackPlayer.setVolume(store.isMuted ? 0 : store.volume);
-  }, [store.volume, store.isMuted]);
-
-  // Apply seeks to RNTP. Single source of truth for both local seeks
-  // (seek() sets lastSeekAt) and remote WS seeks (syncState sets lastSeekAt),
-  // mirroring web's lastSeekAt guard. Avoids double-applying a local seek.
-  useEffect(() => {
-    if (!store.isThisDeviceActive || !store.currentTrack || !isSetup) return;
-    if (store.lastSeekAt === 0) return;
-
-    TrackPlayer.seekTo(getCurrentPosition(store) / 1000);
-  }, [store.lastSeekAt, store.isThisDeviceActive]);
 }

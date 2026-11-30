@@ -10,9 +10,13 @@ import { View, Text, Pressable, StyleSheet } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import { CircleAlert, RotateCcw, X } from 'lucide-react-native';
 import { usePlayerStore } from '../../stores/playerStore';
+import { localTransport, useLocalPlayerStore } from '../../stores/localPlayer';
+import { usePlaybackOwner, usePlayerView } from './usePlayerView';
+import { VIEW } from '../../features/local-player/facade';
 
 export function PlaybackErrorBanner(): ReactElement | null {
-  const playbackError = usePlayerStore((s) => s.playbackError);
+  const playbackError = usePlayerView(VIEW.error);
+  const isLocal = usePlaybackOwner() === 'local';
   const retryPlayback = usePlayerStore((s) => s.retryPlayback);
   const setPlaybackError = usePlayerStore((s) => s.setPlaybackError);
 
@@ -20,12 +24,16 @@ export function PlaybackErrorBanner(): ReactElement | null {
 
   const handleRetry = (): void => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    retryPlayback();
+    if (isLocal) {
+      useLocalPlayerStore.setState({ error: null });
+      localTransport.next();
+    } else retryPlayback();
   };
 
   const handleDismiss = (): void => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    setPlaybackError(null);
+    if (isLocal) useLocalPlayerStore.setState({ error: null });
+    else setPlaybackError(null);
   };
 
   return (

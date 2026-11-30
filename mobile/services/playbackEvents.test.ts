@@ -18,6 +18,13 @@ vi.mock('@rntp/player', () => ({
   PlaybackState: { Ready: 'ready', Ended: 'ended' },
 }));
 
+const localOwns = { value: false };
+const handleLocalPlaybackEvent = vi.fn(async () => undefined);
+vi.mock('../stores/localPlayer', () => ({
+  localOwnsPlayback: () => localOwns.value,
+  handleLocalPlaybackEvent,
+}));
+
 vi.mock('../stores/playerStore', () => ({
   usePlayerStore: { getState: () => storeState },
 }));
@@ -156,5 +163,41 @@ describe('handlePlaybackEvent ended path (background handler contract)', () => {
     await handlePlaybackEvent(ended);
 
     expect(next).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('handlePlaybackEvent ownership routing', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.resetModules();
+    next.mockReset();
+    next.mockResolvedValue(undefined);
+    setMediaItem.mockClear();
+    handleLocalPlaybackEvent.mockClear();
+    localOwns.value = false;
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    localOwns.value = false;
+  });
+
+  it('an Ended that arrives after a takeover advances the LOCAL queue, never POSTs /next', async () => {
+    const { handlePlaybackEvent } = await import('./playbackEvents');
+    localOwns.value = true;
+    await handlePlaybackEvent({ type: 'state', state: 'ended' } as never);
+    expect(handleLocalPlaybackEvent).toHaveBeenCalledTimes(1);
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it('a server error-skip timer that fires after a takeover does nothing', async () => {
+    const { handlePlaybackEvent, resetRetryTracking } = await import('./playbackEvents');
+    resetRetryTracking();
+    handlePlaybackEvent(errorEvent);
+    await vi.advanceTimersByTimeAsync(300);
+    handlePlaybackEvent(errorEvent); // retry failed: skip scheduled
+    await vi.advanceTimersByTimeAsync(10);
+    localOwns.value = true; // server lost before the 2 s skip fires
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(next).not.toHaveBeenCalled();
   });
 });

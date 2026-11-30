@@ -31,3 +31,7 @@ import TrackPlayer from '@rntp/player';
 import 'expo-router/entry';
 
 TrackPlayer.registerBackgroundEventHandler(() => require('./services/playback'));
+// Process-scoped: also runs on a headless start, so lockscreen/headset
+// next/prev reach the local player with no UI. Setup + remote handlers must
+// be registered synchronously here (RNTP 5.11+).
+TrackPlayer.registerPlaybackSession(() => require('./services/playbackSession').startPlaybackSession());

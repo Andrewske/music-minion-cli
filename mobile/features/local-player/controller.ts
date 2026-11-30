@@ -1,0 +1,137 @@
+/**
+ * Ownership switches between the server player and the local player
+ * (plan Decision 3, Phase 2 items 5-6):
+ *   (a) API lost mid-play -> takeover from the ACTUAL RNTP item + position.
+ *   (b) A play started while the API is unreachable -> local queue.
+ *   (c) Reconnect -> no automatic handoff; "Resume on server" hands back.
+ * Every async step re-checks the generation it started under.
+ */
+import type { PlayContext, PlayerStore, Track } from '@music-minion/shared';
+import { applyIfCurrent } from './ownership';
+import { parseItemId } from './mediaIds';
+import { handbackSnapshot, releaseToServer, startLocal, takeOver } from './localDriver';
+import type { Handback, LocalDriverDeps } from './localDriver';
+import type { ConnectivityPort, PreparedPlaylistsPort } from './seams';
+
+export interface PlayRequestBody {
+  readonly trackId: number;
+  readonly context: PlayContext;
+  readonly targetDeviceId: string;
+  readonly sourceDeviceId: string;
+  readonly startPositionMs: number;
+}
+
+export interface ControllerDeps {
+  readonly driver: LocalDriverDeps;
+  readonly server: { getState: () => PlayerStore };
+  readonly connectivity: ConnectivityPort;
+  readonly prepared: PreparedPlaylistsPort;
+  /** Media id of RNTP's active item. */
+  readonly activeMediaId: () => string | null;
+  /** POST /player/play; resolves true on 2xx. Never rejects. */
+  readonly postPlay: (body: PlayRequestBody) => Promise<boolean>;
+  /** The server driver should treat `trackId` as already loaded (no restart). */
+  readonly markServerLoaded: (trackId: number) => void;
+}
+
+const generationOf = (deps: ControllerDeps): number => deps.driver.store.getState().ownership.generation;
+const ownershipOf = (deps: ControllerDeps): ReturnType<LocalDriverDeps['store']['getState']>['ownership'] =>
+  deps.driver.store.getState().ownership;
+
+const snapshotTracks = async (deps: ControllerDeps, context: PlayContext | null): Promise<readonly Track[] | null> => {
+  const id = context?.playlist_id;
+  if (id === undefined) return null;
+  return (await deps.prepared.getPreparedPlaylist(id))?.tracks ?? null;
+};
+
+/** (a) Take over when this device is playing for the server and the API went away. */
+export async function maybeTakeOver(deps: ControllerDeps): Promise<boolean> {
+  const server = deps.server.getState();
+  if (ownershipOf(deps).owner !== 'server' || !server.isThisDeviceActive) return false;
+  const active = parseItemId(deps.activeMediaId());
+  if (active.kind !== 'server') return false;
+  const generation = generationOf(deps);
+  const snapshot = await snapshotTracks(deps, server.currentContext);
+  let taken = false;
+  applyIfCurrent(() => ownershipOf(deps), generation, () => {
+    const s = deps.server.getState();
+    const input = {
+      serverQueue: s.queue, serverIndex: s.queueIndex, serverTrack: s.currentTrack, activeTrackId: active.trackId,
+      context: s.currentContext, shuffle: s.shuffleEnabled, snapshot,
+    };
+    taken = takeOver(deps.driver, input, s.currentContext);
+  });
+  return taken;
+}
+
+/** Watch reachability; returns the unsubscribe. */
+export function watchConnectivity(deps: ControllerDeps): () => void {
+  return deps.connectivity.subscribe((reachable) => {
+    if (!reachable) void maybeTakeOver(deps);
+  });
+}
+
+const offlineTracks = async (deps: ControllerDeps, context: PlayContext, visible: readonly Track[]): Promise<readonly Track[]> => {
+  const snapshot = await snapshotTracks(deps, context);
+  if (snapshot) return snapshot;
+  const ids = context.track_ids;
+  if (!ids) return visible;
+  const byId = new Map(visible.map((t) => [t.id, t]));
+  return ids.map((id) => byId.get(id)).filter((t): t is Track => t !== undefined);
+};
+
+/**
+ * (b) Play `track` in `context`. Unreachable API -> local queue from the
+ * prepared snapshot (or the visible tracks). Reachable -> the server, handing
+ * back first if local owned playback (starting something new is explicit).
+ */
+export async function playTracks(deps: ControllerDeps, track: Track, context: PlayContext, visible: readonly Track[]): Promise<void> {
+  if (deps.connectivity.isApiReachable()) {
+    if (ownershipOf(deps).owner === 'local') await releaseToServer(deps.driver);
+    await deps.server.getState().play(track, context);
+    return;
+  }
+  const tracks = await offlineTracks(deps, context, visible);
+  const shuffle = context.shuffle ?? deps.server.getState().shuffleEnabled;
+  const withStart = tracks.some((t) => t.id === track.id) ? tracks : [track, ...tracks];
+  await startLocal(deps.driver, { tracks: withStart, startTrackId: track.id, shuffle, context });
+}
+
+/** Server context for the handback: the original one, else the local queue in order. */
+export const handbackContext = (handback: Handback, queueIds: readonly number[]): PlayContext =>
+  handback.context ?? { type: 'feed', track_ids: [...queueIds], shuffle: false };
+
+/** Mirror the server's state optimistically so its driver doesn't restart the track. */
+const adoptServerState = (deps: ControllerDeps, h: Handback, context: PlayContext): void => {
+  const s = deps.server.getState();
+  s.set({
+    currentTrack: h.track, currentContext: context, isPlaying: true, positionMs: h.positionMs,
+    trackStartedAt: Date.now() + s.clockOffset, activeDeviceId: s.thisDeviceId, isThisDeviceActive: true,
+    playbackError: null,
+  });
+};
+
+/**
+ * (c) "Resume on server": POST /player/play with the current track,
+ * context and position, targeting this device; switch owner only on
+ * success and only if nothing changed meanwhile.
+ */
+export async function resumeOnServer(deps: ControllerDeps): Promise<boolean> {
+  const handback = handbackSnapshot(deps.driver);
+  if (!handback || ownershipOf(deps).owner !== 'local') return false;
+  const generation = generationOf(deps);
+  const { queue } = deps.driver.store.getState();
+  const context = handbackContext(handback, queue.tracks.slice(queue.index).map((t) => t.id));
+  const s = deps.server.getState();
+  const body = { trackId: handback.track.id, context, targetDeviceId: s.thisDeviceId, sourceDeviceId: s.thisDeviceId, startPositionMs: handback.positionMs };
+  const ok = await deps.postPlay(body);
+  if (!ok) {
+    applyIfCurrent(() => ownershipOf(deps), generation, () => deps.driver.store.setState({ error: 'Could not resume on the server' }));
+    return false;
+  }
+  if (generationOf(deps) !== generation) return false; // user started something else meanwhile
+  adoptServerState(deps, handback, context);
+  deps.markServerLoaded(handback.track.id);
+  await releaseToServer(deps.driver);
+  return true;
+}
