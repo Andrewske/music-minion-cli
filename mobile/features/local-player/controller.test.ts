@@ -2,7 +2,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPlayerStore } from '@music-minion/shared';
 import type { PlayContext, PlayerStore, Track } from '@music-minion/shared';
 import type { StoreApi, UseBoundStore } from 'zustand';
-import { maybeTakeOver, playLocally, playTracks, resumeOnServer, watchConnectivity } from './controller';
+import {
+  isLocalOrganizerFor, maybeTakeOver, playLocally, playOrganizer, playTracks, resumeOnServer, syncOrganizerQueue,
+  watchConnectivity,
+} from './controller';
 import type { ControllerDeps, PlayRequestBody } from './controller';
 import { startLocal } from './localDriver';
 import { createHarness, track, tracks } from './testHarness';
@@ -222,5 +225,60 @@ describe('Resume on server', () => {
     finish(true);
     expect(await pending).toBe(false);
     expect(c.h.deps.store.getState().ownership.owner).toBe('local');
+  });
+});
+
+describe('organizer playback', () => {
+  const input = (pool: Track[], startTrackId: number | null = null): Parameters<typeof playOrganizer>[1] =>
+    ({ sessionId: 's1', playlistId: 7, pool, startTrackId });
+
+  it('offline: plays the on-device pool locally under an organizer context', async () => {
+    const c = setup();
+    expect(await playOrganizer(c.deps, input(tracks(1, 2, 3), 2))).toBe(true);
+    const s = c.h.deps.store.getState();
+    expect(s.ownership.owner).toBe('local');
+    expect(s.queue.tracks[s.queue.index]?.id).toBe(2);
+    expect(s.queue.tracks.map((t) => t.id).sort()).toEqual([1, 2, 3]);
+    expect(s.context).toEqual({ type: 'organizer', session_id: 's1', playlist_id: 7, shuffle: true });
+    expect(isLocalOrganizerFor(c.deps, 's1')).toBe(true);
+    expect(isLocalOrganizerFor(c.deps, 's2')).toBe(false);
+  });
+
+  it('online: the server organizer loop plays it', async () => {
+    const c = setup();
+    c.connectivity.reportWsStatus('connected');
+    const play = vi.fn(async () => undefined);
+    c.server.setState({ play });
+    await playOrganizer(c.deps, input(tracks(5, 6)));
+    expect(play).toHaveBeenCalledWith(track(5), { type: 'organizer', session_id: 's1', playlist_id: 7, shuffle: true });
+    expect(c.h.deps.store.getState().ownership.owner).toBe('server');
+  });
+
+  it('an empty pool plays nothing', async () => {
+    const c = setup();
+    expect(await playOrganizer(c.deps, input([]))).toBe(false);
+    expect(c.h.deps.store.getState().ownership.owner).toBe('server');
+  });
+
+  it('assignments reshape what comes next, never the current track', async () => {
+    const c = setup();
+    await playOrganizer(c.deps, input(tracks(1, 2, 3, 4), 1));
+    const current = (): number | undefined => {
+      const s = c.h.deps.store.getState();
+      return s.queue.tracks[s.queue.index]?.id;
+    };
+    // 1 plays; 1 and 3 get assigned, 9 gets unassigned.
+    expect(syncOrganizerQueue(c.deps, 's1', tracks(2, 4, 9))).toBe(true);
+    const s = c.h.deps.store.getState();
+    expect(current()).toBe(1);
+    expect(s.queue.tracks.slice(s.queue.index + 1).map((t) => t.id).sort()).toEqual([2, 4, 9]);
+    expect(c.h.rntp.queue.map((i) => parseItemId(i.mediaId ?? null)).filter((p) => p.kind === 'local').length).toBeGreaterThan(0);
+  });
+
+  it('does not touch a local queue that is not this session', async () => {
+    const c = setup();
+    await playTracks(c.deps, track(1), { type: 'track' }, tracks(1, 2));
+    expect(syncOrganizerQueue(c.deps, 's1', tracks(7))).toBe(false);
+    expect(c.h.deps.store.getState().queue.tracks.map((t) => t.id)).toEqual([1, 2]);
   });
 });

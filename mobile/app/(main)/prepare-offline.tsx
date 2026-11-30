@@ -1,7 +1,8 @@
 /**
  * Prepare offline (reached from Settings): pick the playlists whose track
- * lists and comparison snapshots are kept on the phone, see how many of their
- * tracks have a local file, snapshot age, and refresh now.
+ * lists and comparison snapshots are kept on the phone, and the organizer
+ * sessions kept for offline assign/unassign; see how many tracks have a
+ * local file, snapshot age, and refresh now.
  */
 import type { ReactElement } from 'react';
 import { ActivityIndicator, FlatList, Pressable, Switch, Text, View } from 'react-native';
@@ -15,7 +16,8 @@ import { prepareRows, type PrepareRow } from '../../features/offline/snapshots/p
 import { onDeviceCount, type PlaylistSummary } from '../../features/offline/snapshots/snapshots';
 import { formatIndexedAgo } from '../../features/local-library/format';
 import { useLocalLibraryStore } from '../../stores/localLibraryStore';
-import { useConnectivityStore, useSnapshotStore } from '../../stores/offlineStores';
+import { useConnectivityStore, useOrganizerSnapshotStore, useSnapshotStore } from '../../stores/offlineStores';
+import { PrepareSessionsSection } from '../../components/settings/PrepareSessionsSection';
 
 const NO_PLAYLISTS: readonly PlaylistSummary[] = [];
 
@@ -58,18 +60,26 @@ export default function PrepareOfflineScreen(): ReactElement {
   const { data } = useQuery({ queryKey: ['playlists', 'local'], queryFn: () => getPlaylistsByLibrary('local') });
   const playlists = data ?? NO_PLAYLISTS;
   const rows = prepareRows(playlists, index, errors);
+  const sessionsRefreshing = useOrganizerSnapshotStore((s) => s.refreshing);
+  const sessionsError = useOrganizerSnapshotStore((s) => s.lastError);
+  const refreshAll = (): void => {
+    void refresh();
+    void useOrganizerSnapshotStore.getState().refresh();
+  };
   return (
     <View className="flex-1 bg-background">
       <ScreenHeader
         title="Prepare offline"
         onBack={() => router.navigate('/settings')}
-        right={<HeaderIconButton icon={RefreshCw} label="Refresh now" onPress={() => void refresh()} disabled={!reachable || refreshing} testID="prepare-refresh" />}
+        right={<HeaderIconButton icon={RefreshCw} label="Refresh now" onPress={refreshAll} disabled={!reachable || refreshing || sessionsRefreshing} testID="prepare-refresh" />}
       />
-      <Banner reachable={reachable} refreshing={refreshing} lastError={lastError} />
+      <Banner reachable={reachable} refreshing={refreshing || sessionsRefreshing} lastError={lastError ?? sessionsError} />
       <FlatList
         data={rows}
         keyExtractor={(r) => String(r.id)}
         renderItem={({ item }) => <PlaylistRow row={item} onToggle={(id) => void toggle(id, playlists)} />}
+        ListHeaderComponent={<Text className="text-text-primary font-bold px-4 py-2">Playlists</Text>}
+        ListFooterComponent={<PrepareSessionsSection reachable={reachable} />}
         contentContainerStyle={{ paddingBottom: 80 }}
       />
     </View>

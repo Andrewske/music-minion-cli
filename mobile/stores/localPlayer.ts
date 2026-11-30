@@ -13,8 +13,10 @@ import {
   handleLocalEvent, localNext, localPause, localPlay, localPrev, restoreLocal, seekLocal, toggleLocalShuffle,
 } from '../features/local-player/localDriver';
 import type { LocalDriverDeps } from '../features/local-player/localDriver';
-import { maybeTakeOver, playLocally, playTracks, resumeOnServer, watchConnectivity } from '../features/local-player/controller';
-import type { ControllerDeps, PlayRequestBody } from '../features/local-player/controller';
+import {
+  maybeTakeOver, playLocally, playOrganizer, playTracks, resumeOnServer, syncOrganizerQueue, watchConnectivity,
+} from '../features/local-player/controller';
+import type { ControllerDeps, OrganizerPlayInput, PlayRequestBody } from '../features/local-player/controller';
 import type { TransportActions } from '../features/local-player/facade';
 import { connectivityPort, outboxEnqueue, preparedPlaylistsPort } from '../features/local-player/dataLayerAdapters';
 import { readJsonFile } from '../features/offline/storage/jsonFile';
@@ -111,6 +113,11 @@ export const playFromContext = (track: Track, context: PlayContext, visible: rea
 /** Local player only (on-device files), even when the server is reachable. */
 export const playTracksLocally = (track: Track, context: PlayContext, tracks: readonly Track[]): Promise<void> =>
   playLocally(controllerDeps, track, context, tracks);
+
+export const playOrganizerPool = (input: OrganizerPlayInput): Promise<boolean> => playOrganizer(controllerDeps, input);
+
+export const followOrganizerPool = (sessionId: string, pool: readonly Track[]): boolean =>
+  syncOrganizerQueue(controllerDeps, sessionId, pool);
 
 export const resumePlaybackOnServer = (): Promise<boolean> => resumeOnServer(controllerDeps);
 

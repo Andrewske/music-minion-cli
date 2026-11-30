@@ -24,6 +24,8 @@ interface BucketCardProps {
   onDeleteBucket: (bucketId: string) => void;
   isFirst: boolean;
   isLast: boolean;
+  /** Move/shuffle/delete need the server: when set, the actions row shows this instead. */
+  actionsBlockedReason?: string | null;
 }
 
 export function BucketCard(props: BucketCardProps): ReactElement {
@@ -39,7 +41,11 @@ export function BucketCard(props: BucketCardProps): ReactElement {
       <BucketHeader bucket={props.bucket} expanded={expanded} onToggle={handleToggle} />
       {expanded && (
         <View style={styles.expandedContent}>
-          <BucketActions {...props} />
+          {props.actionsBlockedReason ? (
+            <Text testID="bucket-actions-blocked" style={styles.blocked}>{props.actionsBlockedReason}</Text>
+          ) : (
+            <BucketActions {...props} />
+          )}
           <BucketTracks bucket={props.bucket} getTrackLabel={props.getTrackLabel} onRemoveTrack={props.onRemoveTrack} />
         </View>
       )}
@@ -147,6 +153,7 @@ function BucketTracks({ bucket, getTrackLabel, onRemoveTrack }: BucketTracksProp
 }
 
 const styles = StyleSheet.create({
+  blocked: { color: MUTED, fontSize: 12, paddingHorizontal: 12, paddingVertical: 8 },
   card: {
     backgroundColor: '#1E1E1E',
     borderRadius: 12,

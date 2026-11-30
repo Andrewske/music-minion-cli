@@ -4,6 +4,8 @@ Bucket session API endpoints.
 Provides CRUD operations for bucket-based playlist organization with emoji integration.
 """
 
+import sqlite3
+
 from fastapi import APIRouter, HTTPException
 from loguru import logger
 from pydantic import BaseModel
@@ -167,6 +169,30 @@ async def list_sessions_endpoint(playlist_id: int):
     except Exception as e:
         logger.exception(f"Failed to list sessions for playlist {playlist_id}")
         raise HTTPException(status_code=500, detail=f"Failed to list sessions: {e}")
+
+
+class ActiveSessionSummary(BaseModel):
+    """Active session across playlists (mobile Prepare offline list)."""
+
+    id: str
+    playlist_id: int
+    playlist_name: str
+    name: str | None
+    last_opened_at: str | None
+    bucket_count: int
+    assigned_count: int
+
+
+@router.get("/sessions/active", response_model=list[ActiveSessionSummary])
+async def list_active_sessions_endpoint() -> list[dict]:
+    """Every playlist's active session. Read-only; never creates or parks one."""
+    try:
+        return bucket_queries.list_active_sessions()
+    except sqlite3.Error as e:
+        logger.exception("Failed to list active sessions")
+        raise HTTPException(
+            status_code=500, detail=f"Failed to list active sessions: {e}"
+        )
 
 
 @router.post("/sessions/new", response_model=SessionResponse)

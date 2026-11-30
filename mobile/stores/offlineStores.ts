@@ -4,7 +4,7 @@
  * AsyncStorage, expo-file-system and the shared API client.
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { getDefaultApiClient, getPlaylistsByLibrary } from '@music-minion/shared';
+import { getDefaultApiClient, getPlaylistsByLibrary, getSession, listActiveSessions, lookupTracks } from '@music-minion/shared';
 import { createConnectivityStore } from '../features/offline/connectivity/connectivityStore';
 import { isApiReachable, reachableServerId } from '../features/offline/connectivity/connectivity';
 import { createDrainer } from '../features/offline/outbox/drainer';
@@ -12,6 +12,7 @@ import { createFileOutboxStorage } from '../features/offline/outbox/fileStorage'
 import { createOutboxService } from '../features/offline/outbox/outboxService';
 import type { OutboxEntry } from '../features/offline/outbox/outboxTypes';
 import { createSend } from '../features/offline/outbox/send';
+import { createOrganizerSnapshotStore } from '../features/offline/organizer/organizerSnapshotStore';
 import type { TracksPage } from '../features/offline/snapshots/refresh';
 import { createSnapshotStore } from '../features/offline/snapshots/snapshotStore';
 import { deleteJsonFile, readJsonFile, writeJsonFile } from '../features/offline/storage/jsonFile';
@@ -49,6 +50,18 @@ export const useSnapshotStore = createSnapshotStore({
   listPlaylists: () => getPlaylistsByLibrary('local'),
   fetchTracksPage,
   fetchComparisonSnapshot: (id) => getDefaultApiClient().request<unknown>(`/comparisons/offline-snapshot?playlist_id=${id}`),
+  readFile: readJsonFile,
+  writeFile: writeJsonFile,
+  deleteFile: deleteJsonFile,
+  getServerId: currentServerId,
+  now: () => Date.now(),
+});
+
+/** Prepared organizer sessions; read-only endpoints (never the create-or-resume POST). */
+export const useOrganizerSnapshotStore = createOrganizerSnapshotStore({
+  listActiveSessions,
+  fetchSession: (id) => getSession(id),
+  lookupTracks,
   readFile: readJsonFile,
   writeFile: writeJsonFile,
   deleteFile: deleteJsonFile,

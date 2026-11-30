@@ -13,6 +13,7 @@ import {
   removeTrack,
   shuffleTracks,
   sortTracks,
+  syncUpcoming,
   toPersisted,
   upcoming,
   type LocalQueue,
@@ -273,5 +274,26 @@ describe('persistence', () => {
     expect(fromPersisted({ version: 2, trackIds: [], index: 0, repeat: 'off' }, lookup([1]))).toBeNull();
     expect(fromPersisted({ version: 1, trackIds: ['x'], index: 0, repeat: 'off' }, lookup([1]))).toBeNull();
     expect(fromPersisted({ version: 1, trackIds: [1], index: 0, repeat: 'loop' }, lookup([1]))).toBeNull();
+  });
+});
+
+describe('syncUpcoming', () => {
+  const at = (index: number): LocalQueue => ({ tracks: five, index, repeat: 'off', shuffled: true, ended: false });
+  const ids = (q: LocalQueue): number[] => q.tracks.map((t) => t.id);
+
+  it('keeps history + current, filters upcoming to the pool, appends new pool tracks', () => {
+    const q = syncUpcoming(at(1), [track(5), track(3), track(9)]);
+    expect(ids(q)).toEqual([1, 2, 3, 5, 9]);
+    expect(q.index).toBe(1);
+  });
+
+  it('never re-adds the current track and is idempotent', () => {
+    const once = syncUpcoming(at(2), [track(3), track(4)]);
+    expect(ids(once)).toEqual([1, 2, 3, 4]);
+    expect(ids(syncUpcoming(once, [track(3), track(4)]))).toEqual(ids(once));
+  });
+
+  it('an empty pool leaves only what already played', () => {
+    expect(ids(syncUpcoming(at(0), []))).toEqual([1]);
   });
 });

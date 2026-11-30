@@ -12,7 +12,7 @@
 import { Event, PlaybackState, RepeatMode } from '@rntp/player';
 import type { BackgroundEvent, MediaItem, MediaItemTransitionReason } from '@rntp/player';
 import type { PlayContext, Track } from '@music-minion/shared';
-import { buildQueue, currentTrack, next as nextStep, prev as prevStep, jumpTo, shuffleTracks } from '../offline/local-queue/localQueue';
+import { buildQueue, currentTrack, next as nextStep, prev as prevStep, jumpTo, shuffleTracks, syncUpcoming } from '../offline/local-queue/localQueue';
 import type { LocalQueue, QueueStep, Rng } from '../offline/local-queue/localQueue';
 import { recoverAfterCrash } from '../offline/play-recorder/playRecorder';
 import type { EndReason } from '../offline/play-recorder/playRecorder';
@@ -240,6 +240,14 @@ export function toggleLocalShuffle(deps: LocalDriverDeps): void {
   const rest = queue.tracks.slice(queue.index + 1);
   const tracks = queue.shuffled ? queue.tracks : [...upTo, ...shuffleTracks(rest, deps.rng)];
   patch(deps, { queue: { ...queue, tracks, shuffled: !queue.shuffled } });
+  topUp(deps);
+  persistQueue(deps);
+}
+
+/** Swap the upcoming tracks for `pool` without touching the current one (organizer). */
+export function replaceUpcoming(deps: LocalDriverDeps, pool: readonly Track[]): void {
+  if (!isLocal(deps)) return;
+  patch(deps, { queue: syncUpcoming(get(deps).queue, pool) });
   topUp(deps);
   persistQueue(deps);
 }
