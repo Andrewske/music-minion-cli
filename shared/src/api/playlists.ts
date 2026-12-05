@@ -192,3 +192,14 @@ export async function addTrackToPlaylist(playlistId: number, trackId: number): P
 export async function removeTrackFromPlaylist(playlistId: number, trackId: number): Promise<void> {
   await getDefaultApiClient().request(`/playlists/${playlistId}/tracks/${trackId}`, { method: 'DELETE' });
 }
+
+export interface RankAndExportResult {
+  playlist_id: number;
+  crate: { path: string; tracks: number };
+  phone: { path: string; tracks: number; skipped: string[] };
+}
+
+/** Sort a local manual playlist by comparison ELO, then write its Serato crate + PowerAmp M3U8. */
+export async function rankAndExportPlaylist(playlistId: number): Promise<RankAndExportResult> {
+  return getDefaultApiClient().post<RankAndExportResult>(`/playlists/${playlistId}/rank-and-export`);
+}

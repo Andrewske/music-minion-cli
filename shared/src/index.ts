@@ -20,9 +20,9 @@ export {
   updateSmartFilters, pinPlaylist, unpinPlaylist, reorderPinnedPlaylist,
   deletePlaylist, skipSmartPlaylistTrack, unskipSmartPlaylistTrack,
   getSmartPlaylistSkippedTracks, getSmartPlaylistTracks, getPlaylistsByLibrary, getAllPlaylists,
-  getTrackPlaylists, addTrackToPlaylist, removeTrackFromPlaylist,
+  getTrackPlaylists, addTrackToPlaylist, removeTrackFromPlaylist, rankAndExportPlaylist,
 } from './api/playlists';
-export type { TrackPlaylistRef } from './api/playlists';
+export type { TrackPlaylistRef, RankAndExportResult } from './api/playlists';
 export {
   getStreamUrl, getWaveformData, checkStreamAvailable,
   refreshWaveform, purgeSoundcloudWaveforms, getFolders, lookupTracks, formatTrackLabel,

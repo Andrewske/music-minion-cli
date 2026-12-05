@@ -10,6 +10,7 @@ import { WaveformSection } from '../components/builder/WaveformSection';
 import { BuilderActions } from '../components/builder/BuilderActions';
 import FilterPanel from '../components/builder/FilterPanel';
 import { SkippedTracksDialog } from '../components/builder/SkippedTracksDialog';
+import { SortExportButton } from '../components/SortExportButton';
 
 interface PlaylistBuilderProps {
   playlistId: number;
@@ -289,6 +290,13 @@ export function PlaylistBuilder({ playlistId, playlistName, playlistType, soundc
               >
                 {isSyncingToSoundCloud ? 'Syncing...' : 'Sync to SoundCloud'}
               </button>
+            )}
+            {playlistType === 'manual' && (
+              <SortExportButton
+                playlistId={playlistId}
+                className="flex items-center gap-2 px-4 py-2 text-white/60 hover:text-white/90 disabled:text-white/30
+                  text-sm transition-colors border border-white/20 hover:border-white/40 rounded"
+              />
             )}
             <button
               onClick={() => setIsSkippedDialogOpen(true)}
