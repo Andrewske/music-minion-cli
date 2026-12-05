@@ -81,6 +81,10 @@ describe('index + helpers', () => {
     expect(trackFromLookup({ id: 5, title: null, artist: null })).toEqual({ id: 5, title: 'Track #5', artist: null, libraryRelpath: null });
   });
 
+  it('trackFromLookup keeps the track length so the player can seek', () => {
+    expect(trackFromLookup({ id: 5, title: 'A', artist: null, duration: 241.5 })).toMatchObject({ duration: 241.5 });
+  });
+
   it('meta + prune', () => {
     const meta = sessionMetaOf(prepared());
     expect(meta).toMatchObject({ sessionId: 's1', status: 'active', relpaths: ['EDM/2026/one.mp3'] });

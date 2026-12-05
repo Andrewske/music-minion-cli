@@ -70,7 +70,7 @@ export function NowPlaying({ onCollapse }: NowPlayingProps): ReactElement | null
         </Pressable>
         <View style={styles.bannerWrap}><PlaybackErrorBanner /></View>
         <Hero track={track} onDevices={openDevices} />
-        <NowPlayingSeek durationSec={track.duration ?? 0} />
+        <NowPlayingSeek />
         <Transport />
         <PlayerActionRow onDevices={openDevices} onQueue={showQueue} />
         <View style={styles.fullWidth} onLayout={(e) => { upNextY.current = e.nativeEvent.layout.y; }}>
@@ -83,14 +83,14 @@ export function NowPlaying({ onCollapse }: NowPlayingProps): ReactElement | null
 }
 
 /** The only full-player component that re-renders on position ticks (1Hz). */
-function NowPlayingSeek({ durationSec }: { durationSec: number }): ReactElement {
-  const position = usePlaybackPosition();
+function NowPlayingSeek(): ReactElement {
+  const { positionSec, durationSec } = usePlaybackPosition();
   const { seekMs } = useTransport();
   // Server: seek() POSTs and sets lastSeekAt; the server driver applies
   // TrackPlayer.seekTo, so seeking here too would double-apply. Local: the
   // local driver seeks RNTP directly.
   const handleSeek = useCallback((seconds: number): void => seekMs(seconds * 1000), [seekMs]);
-  return <SeekSlider position={position} duration={durationSec} onSeek={handleSeek} />;
+  return <SeekSlider position={positionSec} duration={durationSec ?? 0} onSeek={handleSeek} />;
 }
 
 const Hero = memo(function Hero({ track, onDevices }: { track: Track; onDevices: () => void }): ReactElement {

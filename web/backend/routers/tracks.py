@@ -169,17 +169,18 @@ class TrackLookupItem(BaseModel):
     title: str | None
     artist: str | None
     library_relpath: str | None = None
+    duration: float | None = None
 
 
 def lookup_track_names(db_conn: sqlite3.Connection, track_ids: list[int]) -> list[dict]:
-    """Return {id, title, artist, library_relpath} per existing id, in request order."""
+    """Return {id, title, artist, library_relpath, duration} per existing id, in request order."""
     unique_ids = list(dict.fromkeys(track_ids))
     found: dict[int, dict] = {}
     for start in range(0, len(unique_ids), _LOOKUP_CHUNK_SIZE):
         chunk = unique_ids[start : start + _LOOKUP_CHUNK_SIZE]
         placeholders = ",".join("?" * len(chunk))
         cursor = db_conn.execute(
-            f"SELECT id, title, artist, local_path FROM tracks WHERE id IN ({placeholders})",
+            f"SELECT id, title, artist, duration, local_path FROM tracks WHERE id IN ({placeholders})",
             chunk,
         )
         found.update(
