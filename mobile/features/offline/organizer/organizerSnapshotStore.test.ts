@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { ApiError } from '@music-minion/shared';
 import type { ActiveSessionSummary, BucketSession } from '@music-minion/shared';
 import { EMPTY_LOG, type OutboxLog } from '../outbox/outboxTypes';
 import { ackApplied, appliedMark, clearCoverage } from '../outbox/outbox';
@@ -86,6 +87,23 @@ describe('organizer snapshot store', () => {
     const store = createOrganizerSnapshotStore(deps);
     await store.getState().toggle('s1', active); // default had s1: toggling turns it off
     expect((files.get(S(ORGANIZER_INDEX_FILE)) as { selection: string[] }).selection).toEqual([]);
+  });
+
+  it('a session deleted on the server (404) leaves the selection and stays gone', async () => {
+    const { deps, files } = setup();
+    const store = createOrganizerSnapshotStore(deps);
+    await store.getState().toggle('s1', []);
+    const reads = deps.readsFor({ serverId: 'srv', baseUrl: 'http://srv/api' });
+    let fetches = 0;
+    const gone = { ...deps, readsFor: () => ({ ...reads, fetchSession: async () => { fetches += 1; throw new ApiError(404, 'Session not found'); } }) };
+    const after = createOrganizerSnapshotStore(gone);
+    await after.getState().refresh();
+    expect(after.getState().index.selection).toEqual([]);
+    expect(after.getState().errors).toEqual({});
+    expect(files.has(S(sessionFile('s1')))).toBe(false);
+    expect((files.get(S(ORGANIZER_INDEX_FILE)) as { selection: string[] }).selection).toEqual([]);
+    await after.getState().refresh();
+    expect(fetches).toBe(1);
   });
 
   it('saveLive updates a prepared session only', async () => {

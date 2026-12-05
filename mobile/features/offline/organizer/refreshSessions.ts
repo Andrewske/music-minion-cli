@@ -3,8 +3,12 @@
  * list is GET /buckets/sessions/active and each session is GET
  * /buckets/sessions/{id} (never the create-or-resume POST, which can create
  * or park sessions). Track metadata comes from /tracks/lookup in chunks.
- * A session whose fetch fails keeps its previous file and meta.
+ * A session whose fetch fails keeps its previous file and meta, except a 404:
+ * the session was deleted on the server, so it leaves the selection and its
+ * file goes (otherwise every refresh 404s forever). Its pending outbox
+ * entries are untouched and stay visible under Sync issues.
  */
+import { ApiError } from '@music-minion/shared';
 import type { ActiveSessionSummary, BucketSession, TrackName } from '@music-minion/shared';
 import { judgeFetch, type FetchWindow } from '../outbox/appliedJournal';
 import type { SessionReads } from '../connectivity/pinnedReads';
@@ -42,7 +46,11 @@ export interface SessionRefreshOutcome {
   readonly prepared: readonly PreparedSession[];
   /** sessionId -> error text, for sessions that kept their old snapshot. */
   readonly errors: Readonly<Record<string, string>>;
+  /** Sessions the server no longer has (404): dropped from the selection. */
+  readonly gone: readonly string[];
 }
+
+const isNotFound = (err: unknown): boolean => err instanceof ApiError && err.status === 404;
 
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
@@ -113,12 +121,17 @@ const deleteSessionFiles = async (deps: SessionRefreshDeps, ids: readonly string
 
 type EachOutcome = Omit<SessionRefreshOutcome, 'active'>;
 
+/** Take deleted sessions out of the selection; pruning then drops their meta and files. */
+export const withoutSessions = (index: OrganizerIndex, gone: readonly string[]): OrganizerIndex =>
+  gone.length === 0 || index.selection === null ? index : { ...index, selection: index.selection.filter((id) => !gone.includes(id)) };
+
 const refreshEach = async (
   deps: SessionRefreshDeps, start: OrganizerIndex, ids: readonly string[], serverId: string, active: readonly ActiveSessionSummary[],
 ): Promise<EachOutcome> => {
   let index = start;
   const errors: Record<string, string> = {};
   const prepared: PreparedSession[] = [];
+  const gone: string[] = [];
   for (const id of ids) {
     try {
       const p = await refreshSession(deps, id, serverId, playlistNameFor(id, active, index));
@@ -126,10 +139,11 @@ const refreshEach = async (
       index = withSessionMeta(index, sessionMetaOf(p));
     } catch (err) {
       if (isServerChangedError(err)) throw err;
-      errors[id] = errorText(err);
+      if (isNotFound(err)) gone.push(id);
+      else errors[id] = errorText(err);
     }
   }
-  return { index, prepared, errors };
+  return { index: withoutSessions(index, gone), prepared, errors, gone };
 };
 
 /** Refresh every selected session (or just `only`), then drop unselected files. */
@@ -143,11 +157,11 @@ export const refreshSelectedSessions = async (
   const resolved: OrganizerIndex = start.selection !== null ? start : { ...start, selection: defaultSessionSelection(active) };
   const selected = resolved.selection ?? [];
   const ids = only ? selected.filter((x) => only.includes(x)) : selected;
-  const { index, prepared, errors } = await refreshEach(deps, resolved, ids, serverId, active);
+  const { index, prepared, errors, gone } = await refreshEach(deps, resolved, ids, serverId, active);
   assertCurrent(deps, serverId, 'organizer refresh');
   const pruned = pruneUnselectedSessions(index);
   await deleteSessionFiles(deps, pruned.removed);
-  return { index: pruned.index, active, prepared, errors };
+  return { index: pruned.index, active, prepared, errors, gone };
 };
 
 /**

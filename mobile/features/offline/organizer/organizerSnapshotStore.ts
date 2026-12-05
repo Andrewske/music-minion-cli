@@ -25,7 +25,7 @@ import type { AppliedRecord } from '../outbox/outboxTypes';
 import { migrateLegacy, scopedFiles, type MigrationSpec, type RawFiles } from '../storage/serverScope';
 import { appliedOps, applyOps, groupBySession } from './projection';
 import {
-  defaultSessionSelection, refreshSelectedSessions, withLiveSession, writeFetchedSession, type SessionRefreshDeps, type SessionWriteDeps,
+  defaultSessionSelection, refreshSelectedSessions, withLiveSession, withoutSessions, writeFetchedSession, type SessionRefreshDeps, type SessionWriteDeps,
 } from './refreshSessions';
 import {
   EMPTY_ORGANIZER_INDEX,
@@ -155,7 +155,9 @@ const refreshOnce = async (ctx: Ctx, target: ServerTarget, ids?: readonly string
     const out = await refreshSelectedSessions(deps, ctx.get().index, serverId, ids);
     assertCurrent(deps, serverId, 'organizer index save');
     // Keep a selection toggled while the fetch ran; the next run prunes/fetches for it.
-    await saveIndex(ctx, serverId, { ...out.index, selection: ctx.get().index.selection ?? out.index.selection });
+    // Sessions deleted on the server stay out of it.
+    const selection = withoutSessions({ ...out.index, selection: ctx.get().index.selection ?? out.index.selection }, out.gone).selection;
+    await saveIndex(ctx, serverId, { ...out.index, selection });
     ctx.set((s) => ({ active: out.active, loaded: withLoaded(ctx, out.prepared, out.index), errors: ids ? { ...s.errors, ...out.errors } : out.errors }));
   } catch (err) {
     const prefix = isServerChangedError(err) ? 'Organizer sessions not updated' : 'Refreshing organizer sessions failed';
