@@ -110,10 +110,12 @@ def start_play(
                 )
                 return last_id
 
+        # end_reason NULL: the column defaults to 'skip' (v38), which made an
+        # open play read as a skipped one until end_play() closed it.
         cursor = conn.execute(
             """
-            INSERT INTO radio_history (track_id, source_type, started_at)
-            VALUES (?, ?, datetime('now'))
+            INSERT INTO radio_history (track_id, source_type, started_at, end_reason)
+            VALUES (?, ?, datetime('now'), NULL)
             """,
             (track_id, source_type),
         )
