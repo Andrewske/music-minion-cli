@@ -24,6 +24,7 @@ import * as Haptics from 'expo-haptics';
 import { Music, Pause, Play } from 'lucide-react-native';
 import type { TrackInfo } from '@music-minion/shared';
 import { usePlayerStore, getCurrentPosition } from '../../stores/playerStore';
+import { firstTextEmoji, textEmoji } from '../../features/emoji/displayEmoji';
 import {
   formatDuration,
   playbackFraction,
@@ -153,6 +154,8 @@ export function SwipeableComparisonCard({
 
   const isActive = playState !== 'idle';
 
+  const artEmoji = firstTextEmoji(track.emojis);
+
   return (
     <GestureDetector gesture={gesture}>
       <Animated.View
@@ -174,8 +177,8 @@ export function SwipeableComparisonCard({
         <View style={styles.content}>
           {!compact && (
             <View style={styles.artPlaceholder}>
-              {track.emojis?.[0] ? (
-                <Text style={styles.artEmoji}>{track.emojis[0]}</Text>
+              {artEmoji ? (
+                <Text style={styles.artEmoji}>{artEmoji}</Text>
               ) : (
                 <Music size={28} color="#666" />
               )}
@@ -224,7 +227,7 @@ function CardGenres({ track }: { track: TrackInfo }): React.JSX.Element | null {
       {track.genres.slice(0, 3).map((g) => (
         <View key={g.id} style={styles.genreTag}>
           <Text style={styles.genreText}>
-            {g.emoji_id ? `${g.emoji_id} ` : ''}{g.name}
+            {textEmoji(g.emoji_id) ? `${textEmoji(g.emoji_id)} ` : ''}{g.name}
           </Text>
         </View>
       ))}
