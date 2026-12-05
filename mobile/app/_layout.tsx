@@ -20,12 +20,18 @@ import { useComparisonCacheSync } from '../hooks/useComparisonCacheSync';
 import { PlayerBar } from '../components/player/PlayerBar';
 import { ConnectionStatus } from '../components/ConnectionStatus';
 import { ConnectionStatusContext } from '../hooks/useConnectionStatus';
+import { ROOT_ANCHOR, rootRedirect } from '../features/nav/rootGate';
 import '../global.css';
 import { verifyInstallation } from 'nativewind';
 
 if (__DEV__) {
   verifyInstallation();
 }
+
+// Reopening from the launcher while the playback service kept the process
+// alive re-runs `main` in the same JS runtime with no initial URL; without an
+// anchor the root Stack opens on its first screen, `setup`.
+export const unstable_settings = { anchor: ROOT_ANCHOR };
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -83,16 +89,17 @@ function AppContent() {
     );
   }
 
-  if (!isConfigured && pathname !== '/setup') {
-    return <Redirect href="/setup" />;
+  const redirect = rootRedirect(isConfigured, pathname);
+  if (redirect) {
+    return <Redirect href={redirect} />;
   }
 
   return (
     <ConnectionStatusContext.Provider value={connection}>
       <View style={{ flex: 1, backgroundColor: '#121212', paddingTop: topInset }}>
         <Stack screenOptions={{ headerShown: false }}>
-          <Stack.Screen name="setup" />
           <Stack.Screen name="(main)" />
+          <Stack.Screen name="setup" />
         </Stack>
         <ConnectionStatus status={status} retry={retry} />
         {isConfigured && <PlayerBar />}
