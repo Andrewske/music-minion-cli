@@ -166,6 +166,7 @@ def get_playlist_tracks_with_ratings(
                 t.year,
                 t.bpm,
                 t.key_signature,
+                t.duration,
                 (t.unavailable_at IS NULL) as available,
                 t.artwork_url,
                 t.local_path,

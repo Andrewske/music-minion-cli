@@ -66,7 +66,7 @@ function ActiveBar({ track, bottomPad }: { track: Track; bottomPad: { paddingBot
     <>
       <PlaybackErrorBanner />
       <View testID="player-bar" style={[styles.bar, bottomPad]}>
-        <ProgressLine durationSec={track.duration} />
+        <ProgressLine />
         <View style={styles.row}>
           <BarInfo track={track} onExpand={expand} />
           <BarControls />
@@ -109,9 +109,9 @@ function EmptyBar({ style }: { style: { paddingBottom: number } }): ReactElement
 }
 
 /** The only mini-bar component that re-renders on position ticks (1Hz). */
-function ProgressLine({ durationSec }: { durationSec: number | undefined }): ReactElement {
-  const position = usePlaybackPosition();
-  const fraction = progressFraction(position, durationSec);
+function ProgressLine(): ReactElement {
+  const { positionSec, durationSec } = usePlaybackPosition();
+  const fraction = progressFraction(positionSec, durationSec);
   return (
     <View testID="player-bar-progress" style={styles.progressTrack} pointerEvents="none">
       <View style={[styles.progressFill, { width: `${fraction * 100}%` }]} />

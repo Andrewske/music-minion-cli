@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { SEEK_SETTLE_MS, clampToDuration, playbackPositionSec, progressFraction, readsStoreClock } from './progress';
+import { SEEK_SETTLE_MS, clampToDuration, effectiveDurationSec, playbackPositionSec, progressFraction, readsStoreClock } from './progress';
 
 const base = { isThisDeviceActive: false, localPositionSec: 0, remotePositionMs: 0, durationSec: 300 };
 
@@ -74,5 +74,23 @@ describe('progressFraction', () => {
     expect(progressFraction(30, undefined)).toBe(0);
     expect(progressFraction(30, 0)).toBe(0);
     expect(progressFraction(Number.POSITIVE_INFINITY, 120)).toBe(0);
+  });
+});
+
+describe('effectiveDurationSec', () => {
+  it('prefers the track duration', () => {
+    expect(effectiveDurationSec(240, 239.8)).toBe(240);
+  });
+
+  it("falls back to RNTP's duration when the track has none", () => {
+    expect(effectiveDurationSec(undefined, 239.8)).toBe(239.8);
+    expect(effectiveDurationSec(0, 239.8)).toBe(239.8);
+    expect(effectiveDurationSec(null, 239.8)).toBe(239.8);
+  });
+
+  it('is unknown when neither is usable', () => {
+    expect(effectiveDurationSec(undefined, 0)).toBeUndefined();
+    expect(effectiveDurationSec(0, Number.NaN)).toBeUndefined();
+    expect(effectiveDurationSec(undefined, undefined)).toBeUndefined();
   });
 });

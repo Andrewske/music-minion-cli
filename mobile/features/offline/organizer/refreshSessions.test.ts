@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { ApiError } from '@music-minion/shared';
 import type { ActiveSessionSummary, TrackName } from '@music-minion/shared';
 import { defaultSessionSelection, fetchTrackMeta, refreshSelectedSessions, withLiveSession, type SessionRefreshDeps } from './refreshSessions';
 import { EMPTY_ORGANIZER_INDEX, LOOKUP_CHUNK_SIZE, sessionFile } from './sessionSnapshot';
@@ -59,6 +60,35 @@ describe('refreshSelectedSessions', () => {
     const out = await refreshSelectedSessions(deps, { ...EMPTY_ORGANIZER_INDEX, selection: ['s1'], meta: { s1: old } }, 'srv');
     expect(out.errors.s1).toMatch(/404/);
     expect(out.index.meta.s1).toBe(old);
+  });
+
+  it('drops a session deleted on the server (404) instead of retrying it forever', async () => {
+    const deps: Fake = {
+      ...fake({ s2: session({ id: 's2' }) }, [active('s2')]),
+      fetchSession: async (id: string): Promise<unknown> => {
+        if (id === 's1') throw new ApiError(404, 'Session not found');
+        return session({ id: 's2' });
+      },
+    };
+    deps.files.set(sessionFile('s1'), {});
+    const ack = vi.spyOn(deps, 'ackApplied');
+    const old = { sessionId: 's1', playlistId: 7, playlistName: 'Old', name: null, status: 'active' as const, serverId: 'srv', fetchedAt: 1, relpaths: [] };
+    const out = await refreshSelectedSessions(deps, { ...EMPTY_ORGANIZER_INDEX, selection: ['s1', 's2'], meta: { s1: old } }, 'srv');
+    expect(out.gone).toEqual(['s1']);
+    expect(out.errors).toEqual({});
+    expect(out.index.selection).toEqual(['s2']);
+    expect(out.index.meta.s1).toBeUndefined();
+    expect(deps.files.has(sessionFile('s1'))).toBe(false);
+    // Only s2's fetch acks journal records; nothing is dropped for s1.
+    expect(ack.mock.calls.flat(2)).toEqual([]);
+  });
+
+  it('keeps a session whose fetch fails with anything but 404', async () => {
+    const deps: Fake = { ...fake({}, [active('s1')]), fetchSession: async (): Promise<unknown> => { throw new ApiError(500, 'boom'); } };
+    const out = await refreshSelectedSessions(deps, { ...EMPTY_ORGANIZER_INDEX, selection: ['s1'] }, 'srv');
+    expect(out.gone).toEqual([]);
+    expect(out.index.selection).toEqual(['s1']);
+    expect(out.errors.s1).toMatch(/boom/);
   });
 
   it('rejects a response for another session', async () => {

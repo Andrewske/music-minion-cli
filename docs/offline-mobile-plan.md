@@ -430,7 +430,7 @@ One release APK from `fix/offline-final-e2e` (base `feat/offline-integration` at
 - The emulator clock ran 10.7 s behind the host. So local `ended_at` times look about 11 s before the server row that the handback opens. This is a test artifact; phones sync time over NTP. Comparing phone and server timestamps on the emulator needs that offset.
 - `start_play`'s 15-minute dedup still reuses a closed live row (#148 only exempts imported rows). Replaying a track within 15 minutes of an earlier live play reopens that row, and the next end or handback overwrites its `ended_at` and `position_ms`. In this run, row 10979 (11's server play) was rewritten 3 times by the later process-death runs. This merge behavior predates the offline work. It matters more now, because handback closes rows at an exact `previousPlayEndedAtUtc`. Should the dedup skip rows that already have an `ended_at`?
 - The crashed play is closed at its last checkpoint (progress every 5 s), as designed.
-- Still open from the last run: a prepared organizer session deleted on the server returns 404 on every refresh and is never pruned.
+- Still open from the last run: a prepared organizer session deleted on the server returns 404 on every refresh and is never pruned. (Fixed in `fix/offline-device-bugs`: a 404 drops it from the selection.)
 - Test hygiene: `am force-stop com.google.android.documentsui` before the run (a leftover picker made `expo-share-intent` restart MainActivity and broke 10).
 
 **Can't be emulated (real Pixel only).**
@@ -441,3 +441,13 @@ One release APK from `fix/offline-final-e2e` (base `feat/offline-integration` at
 - `content://` playback of MP3, M4A, WAV and AIFF.
 - Screen off for 1 h with natural transitions (Doze).
 - Embedded artwork on the lockscreen for local items.
+
+## Pixel 9 Pro device run fixes (`fix/offline-device-bugs`, 2026-12-05)
+
+- Launcher reopen after Back (process alive for the playback service) showed setup: root Stack now anchored on `(main)`.
+- Queue rows showed a UUID: `track.emojis[0]` was a custom emoji id. Rows show the first Unicode emoji only.
+- Lengths: playlist tracks and `/tracks/lookup` return `duration`; the player falls back to RNTP's duration. Snapshots prepared before this keep no lengths until the next refresh.
+- Media-key play/pause in server mode now goes through the store (POST) via RNTP `play`/`pause` remote handlers.
+- `radio_history` rows with `end_reason='skip'` and no `ended_at` were open plays: the column defaulted to `'skip'`. v82 inserts NULL and clears open rows. A row stays open until the next play/next/handback closes it, as before.
+- Prepared organizer sessions that 404 are pruned.
+- Not run: Maestro (no emulator was attached, only the phone).

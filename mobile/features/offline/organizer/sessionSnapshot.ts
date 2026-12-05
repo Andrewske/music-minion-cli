@@ -141,6 +141,7 @@ export const trackFromLookup = (t: TrackName): SnapshotTrack => ({
   id: t.id,
   title: t.title ?? `Track #${t.id}`,
   artist: t.artist ?? null,
+  ...(t.duration != null ? { duration: t.duration } : {}),
   libraryRelpath: t.library_relpath ?? null,
 });
 

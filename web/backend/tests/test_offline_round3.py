@@ -92,7 +92,7 @@ def test_migration_v81_adds_unique_client_play_id() -> None:
             r["name"]: r["unique"]
             for r in conn.execute("PRAGMA index_list(radio_history)")
         }
-    assert SCHEMA_VERSION == 81
+    assert SCHEMA_VERSION >= 81
     assert "client_play_id" in cols
     assert indexes.get("idx_radio_history_client_play_id") == 1
 

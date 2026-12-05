@@ -179,8 +179,20 @@ class TestLookupTracks:
         response = client.post("/api/tracks/lookup", json={"ids": [second, first]})
         assert response.status_code == 200
         assert response.json() == [
-            {"id": second, "title": "Beta", "artist": None, "library_relpath": None},
-            {"id": first, "title": "Alpha", "artist": "Zed", "library_relpath": None},
+            {
+                "id": second,
+                "title": "Beta",
+                "artist": None,
+                "library_relpath": None,
+                "duration": None,
+            },
+            {
+                "id": first,
+                "title": "Alpha",
+                "artist": "Zed",
+                "library_relpath": None,
+                "duration": None,
+            },
         ]
 
     def test_lookup_omits_unknown_and_dedupes(self):
@@ -242,16 +254,22 @@ class TestTrackNotes:
             f"/api/tracks/{notes_track}/notes", json={"notes": "my note"}
         )
         assert response.status_code == 200
-        assert client.get(f"/api/tracks/{notes_track}/notes").json()["notes"] == "my note"
+        assert (
+            client.get(f"/api/tracks/{notes_track}/notes").json()["notes"] == "my note"
+        )
         with get_db_connection() as conn:
             row = conn.execute(
                 "SELECT file_mtime FROM tracks WHERE id = ?", (notes_track,)
             ).fetchone()
         assert row["file_mtime"] is not None
 
-    def test_put_notes_keeps_pending_external_change_visible(self, notes_track: int) -> None:
+    def test_put_notes_keeps_pending_external_change_visible(
+        self, notes_track: int
+    ) -> None:
         with get_db_connection() as conn:
-            conn.execute("UPDATE tracks SET file_mtime = 1 WHERE id = ?", (notes_track,))
+            conn.execute(
+                "UPDATE tracks SET file_mtime = 1 WHERE id = ?", (notes_track,)
+            )
             conn.commit()
         client.put(f"/api/tracks/{notes_track}/notes", json={"notes": "edited"})
         with get_db_connection() as conn:

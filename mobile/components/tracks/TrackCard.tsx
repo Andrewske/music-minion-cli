@@ -8,6 +8,7 @@ import { Text } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import type { Track } from '@music-minion/shared';
 import { trackRowSubtitle } from '../../features/home/trackRow';
+import { firstTextEmoji } from '../../features/emoji/displayEmoji';
 import { TrackRow, trackRowText } from './TrackRow';
 import { useIsOnDevice } from '../../stores/localLibraryStore';
 
@@ -27,7 +28,7 @@ const formatDuration = (seconds?: number): string => {
 };
 
 function Trailing({ track }: { track: Track }): ReactElement {
-  const tag = track.emojis?.[0];
+  const tag = firstTextEmoji(track.emojis);
   const rating = track.elo_rating != null ? String(Math.round(track.elo_rating)) : null;
   const top = [tag, rating].filter((v): v is string => Boolean(v)).join(' ');
   return (
