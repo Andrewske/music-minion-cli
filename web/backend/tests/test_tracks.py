@@ -157,21 +157,6 @@ class TestSearchTracks:
         assert isinstance(response.json(), list)
 
 
-class TestScrobbleTrack:
-    """Test scrobble endpoint."""
-
-    def test_scrobble_missing_track_returns_404(self):
-        response = client.post("/api/tracks/99999/scrobble", json={"played_ms": 30000})
-        assert response.status_code == 404
-
-    def test_scrobble_valid_track_returns_200(self, seeded_track_id: int):
-        response = client.post(
-            f"/api/tracks/{seeded_track_id}/scrobble", json={"played_ms": 60000}
-        )
-        assert response.status_code == 200
-        assert response.json() == {"ok": True}
-
-
 def _seed_tracks(rows: list[tuple[str, str | None]]) -> list[int]:
     """Insert (title, artist) rows into the isolated test DB and return ids."""
     with get_db_connection() as conn:
@@ -194,8 +179,20 @@ class TestLookupTracks:
         response = client.post("/api/tracks/lookup", json={"ids": [second, first]})
         assert response.status_code == 200
         assert response.json() == [
-            {"id": second, "title": "Beta", "artist": None},
-            {"id": first, "title": "Alpha", "artist": "Zed"},
+            {
+                "id": second,
+                "title": "Beta",
+                "artist": None,
+                "library_relpath": None,
+                "duration": None,
+            },
+            {
+                "id": first,
+                "title": "Alpha",
+                "artist": "Zed",
+                "library_relpath": None,
+                "duration": None,
+            },
         ]
 
     def test_lookup_omits_unknown_and_dedupes(self):
@@ -257,16 +254,22 @@ class TestTrackNotes:
             f"/api/tracks/{notes_track}/notes", json={"notes": "my note"}
         )
         assert response.status_code == 200
-        assert client.get(f"/api/tracks/{notes_track}/notes").json()["notes"] == "my note"
+        assert (
+            client.get(f"/api/tracks/{notes_track}/notes").json()["notes"] == "my note"
+        )
         with get_db_connection() as conn:
             row = conn.execute(
                 "SELECT file_mtime FROM tracks WHERE id = ?", (notes_track,)
             ).fetchone()
         assert row["file_mtime"] is not None
 
-    def test_put_notes_keeps_pending_external_change_visible(self, notes_track: int) -> None:
+    def test_put_notes_keeps_pending_external_change_visible(
+        self, notes_track: int
+    ) -> None:
         with get_db_connection() as conn:
-            conn.execute("UPDATE tracks SET file_mtime = 1 WHERE id = ?", (notes_track,))
+            conn.execute(
+                "UPDATE tracks SET file_mtime = 1 WHERE id = ?", (notes_track,)
+            )
             conn.commit()
         client.put(f"/api/tracks/{notes_track}/notes", json={"notes": "edited"})
         with get_db_connection() as conn:

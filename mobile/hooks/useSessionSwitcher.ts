@@ -18,6 +18,7 @@ import Toast from 'react-native-toast-message';
 import type { NavigationProp } from '@react-navigation/native';
 import type { BucketSession } from '@music-minion/shared';
 import { useOrganizerSessionActions } from './useOrganizerSessions';
+import { useSessionSettle } from './useSessionSettle';
 import { useOrganizerStore } from '../stores/organizerStore';
 import { usePlayerStore } from '../stores/playerStore';
 import { followSessionWithPlayback } from '../features/organizer/playbackRebind';
@@ -49,6 +50,8 @@ export interface SessionSwitcher {
   confirmFinish: () => void;
   /** True from the moment a transition starts until its playback rebind settles. */
   isChanging: boolean;
+  /** Waiting for the loaded session's changes to reach the server before a transition. */
+  syncing: boolean;
 }
 
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
@@ -119,18 +122,41 @@ function useSerializedChange(loadedId: string | undefined): { run: SessionChange
   return { run, busy };
 }
 
+/** A session change that acts on `targetId`'s membership. */
+type TargetedChange = (targetId: string | undefined, ...args: Parameters<SessionChange>) => Promise<void>;
+
+/**
+ * Finishing, deleting or leaving (new/switch parks it) a session acts on its
+ * membership: under that session's gate, its outbox commands land first.
+ * The gate is the session the action targets (deleting another session
+ * settles that one, not the loaded one).
+ */
+function useSettledRun(run: SessionChange): { run: TargetedChange; syncing: boolean } {
+  const { syncing, runSettled } = useSessionSettle();
+  const settledRun = useCallback<TargetedChange>(
+    (targetId, action, success, failure) => run(() => runSettled(targetId, action), success, failure),
+    [run, runSettled],
+  );
+  return { run: settledRun, syncing };
+}
+
 export function useSessionSwitcher(options: UseSessionSwitcherOptions): SessionSwitcher {
   useSyncLoadedSession(options);
   const actions = useOrganizerSessionActions(options.playlistId);
-  const { run, busy } = useSerializedChange(options.loaded?.id);
+  const loadedId = options.loaded?.id;
+  const serialized = useSerializedChange(loadedId);
+  const { run, syncing } = useSettledRun(serialized.run);
+  const busy = serialized.busy;
   const { newSession, switchSession, deleteSession, finishSession } = actions;
+  const runLoaded = useCallback<SessionChange>((action, success, failure) => run(loadedId, action, success, failure), [run, loadedId]);
   return {
-    newSession: useCallback(() => run(newSession, null, 'Failed to start a new session'), [run, newSession]),
-    switchSession: useCallback((id: string) => run(() => switchSession(id), null, 'Failed to load session'), [run, switchSession]),
-    deleteSession: useCallback((id: string) => run(() => deleteSession(id), 'Session deleted', 'Failed to delete session'), [run, deleteSession]),
+    newSession: useCallback(() => runLoaded(newSession, null, 'Failed to start a new session'), [runLoaded, newSession]),
+    switchSession: useCallback((id: string) => runLoaded(() => switchSession(id), null, 'Failed to load session'), [runLoaded, switchSession]),
+    deleteSession: useCallback((id: string) => run(id, () => deleteSession(id), 'Session deleted', 'Failed to delete session'), [run, deleteSession]),
     renameSession: useRename(actions.renameSession),
-    confirmFinish: useConfirmFinish(run, finishSession, options.isDiscovery),
+    confirmFinish: useConfirmFinish(runLoaded, finishSession, options.isDiscovery),
     isChanging: busy || actions.isChanging,
+    syncing,
   };
 }
 

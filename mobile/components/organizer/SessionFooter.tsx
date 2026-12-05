@@ -10,9 +10,20 @@ interface SessionFooterProps {
   onFinish: () => void;
   isApplying: boolean;
   isFinishing: boolean;
+  /** Apply/Finish need the server: when set, the footer shows this one line instead. */
+  blockedReason?: string | null;
 }
 
-export function SessionFooter({ onApply, onFinish, isApplying, isFinishing }: SessionFooterProps): React.JSX.Element {
+export function SessionFooter({ onApply, onFinish, isApplying, isFinishing, blockedReason }: SessionFooterProps): React.JSX.Element {
+  if (blockedReason) {
+    return (
+      <View className="px-4 py-3 border-t border-neutral-800 bg-background">
+        <Text testID="organizer-footer-blocked" className="text-text-secondary text-sm text-center">
+          Apply / Finish · {blockedReason}
+        </Text>
+      </View>
+    );
+  }
   return (
     <View className="flex-row gap-2 px-4 py-2 border-t border-neutral-800 bg-background">
       <Pressable

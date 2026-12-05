@@ -39,3 +39,13 @@ export function resolveStreamUrl(trackId: number): string {
   if (trackId !== brokenTrackId) return getStreamUrl(trackId);
   return `${getDefaultApiClient().getBaseUrl()}/e2e-broken-stream/${trackId}`;
 }
+
+/**
+ * True while the bad-stream seam is armed for (or has claimed) this track, so
+ * the playback resolver skips the on-device file and the broken HTTP URL is
+ * what RNTP loads. Always false outside E2E builds.
+ */
+export function isBadStreamTarget(trackId: number): boolean {
+  if (!E2E_ENABLED) return false;
+  return armed || trackId === brokenTrackId;
+}

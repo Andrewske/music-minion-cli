@@ -186,6 +186,14 @@ describe('syncState queue delta sync (slim broadcasts)', () => {
     expect(store.getState().lastStateSeq).toBe(1);
   });
 
+  it('mirrors currentHistoryId, even when the rest of the broadcast is an echo', () => {
+    const store = createPlayerStore(makeDeps());
+    store.getState().syncState(fatPayload([track(1), track(2)], 3, 1, { currentHistoryId: 41 }) as any);
+    expect(store.getState().currentHistoryId).toBe(41);
+    store.getState().syncState(slimPayload(3, 2, { currentHistoryId: 42 }) as any);
+    expect(store.getState().currentHistoryId).toBe(42);
+  });
+
   it('slim broadcast with SAME queueVersion preserves queue array identity', () => {
     const store = createPlayerStore(makeDeps());
     store.getState().syncState(fatPayload([track(1), track(2)], 3, 1) as any);

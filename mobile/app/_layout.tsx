@@ -12,17 +12,26 @@ import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-cont
 import Toast from 'react-native-toast-message';
 import { createApiClient, setDefaultApiClient } from '@music-minion/shared';
 import { hydrateStorage } from '../stores/playerStore';
+import { useLocalLibraryStore } from '../stores/localLibraryStore';
 import { useServerUrl } from '../hooks/useServerUrl';
 import { useSyncWebSocket } from '../hooks/useSyncWebSocket';
+import { useOfflineRuntime } from '../hooks/useOfflineRuntime';
+import { useComparisonCacheSync } from '../hooks/useComparisonCacheSync';
 import { PlayerBar } from '../components/player/PlayerBar';
 import { ConnectionStatus } from '../components/ConnectionStatus';
 import { ConnectionStatusContext } from '../hooks/useConnectionStatus';
+import { ROOT_ANCHOR, rootRedirect } from '../features/nav/rootGate';
 import '../global.css';
 import { verifyInstallation } from 'nativewind';
 
 if (__DEV__) {
   verifyInstallation();
 }
+
+// Reopening from the launcher while the playback service kept the process
+// alive re-runs `main` in the same JS runtime with no initial URL; without an
+// anchor the root Stack opens on its first screen, `setup`.
+export const unstable_settings = { anchor: ROOT_ANCHOR };
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -50,6 +59,12 @@ function AppContent() {
     }
   }, [serverUrl]);
 
+  // Load the on-device library index; re-index in the background when it is
+  // older than 24 h. Never blocks startup: until it loads, tracks stream.
+  useEffect(() => {
+    void useLocalLibraryStore.getState().refreshIfStale();
+  }, []);
+
   // Route shared URLs to the settings screen. Works on cold start because the
   // ShareIntentProvider is always mounted at the root layout.
   useEffect(() => {
@@ -62,6 +77,10 @@ function AppContent() {
   const { status, retry } = useSyncWebSocket({ serverUrl });
   const connection = useMemo(() => ({ status, retry }), [status, retry]);
 
+  // Offline data layer: /health probes, onlineManager, outbox drains, snapshot refresh.
+  useOfflineRuntime(serverUrl, status);
+  useComparisonCacheSync();
+
   if (isLoading) {
     return (
       <View style={{ flex: 1, backgroundColor: '#121212', justifyContent: 'center', alignItems: 'center' }}>
@@ -70,16 +89,17 @@ function AppContent() {
     );
   }
 
-  if (!isConfigured && pathname !== '/setup') {
-    return <Redirect href="/setup" />;
+  const redirect = rootRedirect(isConfigured, pathname);
+  if (redirect) {
+    return <Redirect href={redirect} />;
   }
 
   return (
     <ConnectionStatusContext.Provider value={connection}>
       <View style={{ flex: 1, backgroundColor: '#121212', paddingTop: topInset }}>
         <Stack screenOptions={{ headerShown: false }}>
-          <Stack.Screen name="setup" />
           <Stack.Screen name="(main)" />
+          <Stack.Screen name="setup" />
         </Stack>
         <ConnectionStatus status={status} retry={retry} />
         {isConfigured && <PlayerBar />}

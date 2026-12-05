@@ -181,6 +181,8 @@ export interface PlaylistTrackEntry {
   soundcloud_url?: string;
   /** In the user's SoundCloud likes (sc_likes). */
   sc_liked?: boolean;
+  /** Path relative to the music library root (Syncthing join key for on-device playback); null when not a library file. */
+  library_relpath?: string | null;
 }
 
 export interface PlaylistTracksResponse {

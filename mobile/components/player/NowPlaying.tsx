@@ -20,7 +20,7 @@ import type { ReactElement } from 'react';
 import { View, Text, Pressable, StyleSheet, ScrollView, Platform, useWindowDimensions } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
-import { Check, MonitorSpeaker, Pause, Play, SkipBack, SkipForward } from 'lucide-react-native';
+import { MonitorSpeaker, Pause, Play, SkipBack, SkipForward } from 'lucide-react-native';
 import type { Track } from '@music-minion/shared';
 import { usePlayerStore } from '../../stores/playerStore';
 import { SeekSlider } from './SeekSlider';
@@ -31,6 +31,9 @@ import { TrackArtwork } from './TrackArtwork';
 import { PlayerActionRow } from './PlayerActionRow';
 import { UpNextList } from './UpNextList';
 import { usePlaybackPosition } from './usePlaybackPosition';
+import { ResumeOnServerButton } from './ResumeOnServerButton';
+import { usePlaybackOwner, usePlayerView, useTransport } from './usePlayerView';
+import { VIEW, canTransferDevice } from '../../features/local-player/facade';
 import { playerSecondLine } from '../../features/player/devices';
 import { fullPlayerInsets } from '../../features/player/sheetInsets';
 
@@ -45,12 +48,11 @@ const haptic = (style: Haptics.ImpactFeedbackStyle): void => {
 /**
  * Render budget: the root subscribes to `currentTrack` only, so it re-renders
  * on track change and its own state. Position ticks re-render NowPlayingSeek
- * alone; play/pause re-renders Transport; the scrobble flag re-renders
- * ScrobbledSlot. Hero, PlayerActionRow and UpNextList are memoized and get
+ * alone; play/pause re-renders Transport. Hero, PlayerActionRow and UpNextList are memoized and get
  * stable callbacks, so none of them re-render while a track plays.
  */
 export function NowPlaying({ onCollapse }: NowPlayingProps): ReactElement | null {
-  const track = usePlayerStore((s) => s.currentTrack);
+  const track = usePlayerView(VIEW.track);
   const [devicesOpen, setDevicesOpen] = useState(false);
   const scrollRef = useRef<ScrollView>(null);
   const upNextY = useRef(0);
@@ -68,8 +70,7 @@ export function NowPlaying({ onCollapse }: NowPlayingProps): ReactElement | null
         </Pressable>
         <View style={styles.bannerWrap}><PlaybackErrorBanner /></View>
         <Hero track={track} onDevices={openDevices} />
-        <NowPlayingSeek durationSec={track.duration ?? 0} />
-        <ScrobbledSlot />
+        <NowPlayingSeek />
         <Transport />
         <PlayerActionRow onDevices={openDevices} onQueue={showQueue} />
         <View style={styles.fullWidth} onLayout={(e) => { upNextY.current = e.nativeEvent.layout.y; }}>
@@ -82,20 +83,22 @@ export function NowPlaying({ onCollapse }: NowPlayingProps): ReactElement | null
 }
 
 /** The only full-player component that re-renders on position ticks (1Hz). */
-function NowPlayingSeek({ durationSec }: { durationSec: number }): ReactElement {
-  const position = usePlaybackPosition();
-  const seek = usePlayerStore((s) => s.seek);
-  // seek() POSTs and sets lastSeekAt; the playback engine's lastSeekAt effect
-  // applies TrackPlayer.seekTo. Seeking locally here too would double-apply.
-  const handleSeek = useCallback((seconds: number): void => void seek(seconds * 1000), [seek]);
-  return <SeekSlider position={position} duration={durationSec} onSeek={handleSeek} />;
+function NowPlayingSeek(): ReactElement {
+  const { positionSec, durationSec } = usePlaybackPosition();
+  const { seekMs } = useTransport();
+  // Server: seek() POSTs and sets lastSeekAt; the server driver applies
+  // TrackPlayer.seekTo, so seeking here too would double-apply. Local: the
+  // local driver seeks RNTP directly.
+  const handleSeek = useCallback((seconds: number): void => seekMs(seconds * 1000), [seekMs]);
+  return <SeekSlider position={positionSec} duration={durationSec ?? 0} onSeek={handleSeek} />;
 }
 
 const Hero = memo(function Hero({ track, onDevices }: { track: Track; onDevices: () => void }): ReactElement {
   const { width } = useWindowDimensions();
-  const isThisDeviceActive = usePlayerStore((s) => s.isThisDeviceActive);
+  const isThisDeviceActive = usePlayerView(VIEW.isThisDeviceActive);
   const devices = usePlayerStore((s) => s.availableDevices);
   const activeDeviceId = usePlayerStore((s) => s.activeDeviceId);
+  const owner = usePlaybackOwner();
   const line = playerSecondLine({ isThisDeviceActive, artist: track.artist, devices, activeDeviceId });
   const artSize = Math.min(width - 112, 264);
   return (
@@ -107,7 +110,8 @@ const Hero = memo(function Hero({ track, onDevices }: { track: Track; onDevices:
         {track.title}
       </Text>
       <Text style={styles.artist} numberOfLines={1}>{track.artist ?? 'Unknown Artist'}</Text>
-      {line.isRemote ? <RemoteDeviceChip text={line.text} onPress={onDevices} /> : null}
+      {line.isRemote && canTransferDevice(owner) ? <RemoteDeviceChip text={line.text} onPress={onDevices} /> : null}
+      <ResumeOnServerButton />
     </>
   );
 });
@@ -128,32 +132,17 @@ function RemoteDeviceChip({ text, onPress }: { text: string; onPress: () => void
   );
 }
 
-const ScrobbledSlot = memo(function ScrobbledSlot(): ReactElement {
-  const visible = usePlayerStore((s) => s.scrobbledThisPlaythrough);
-  return (
-    <View style={styles.scrobbledSlot}>
-      {visible ? (
-        <View testID="now-playing-scrobbled" style={styles.scrobbled}>
-          <Check size={13} color="#666" strokeWidth={2.5} />
-          <Text style={styles.scrobbledText}>Counted as played</Text>
-        </View>
-      ) : null}
-    </View>
-  );
-});
-
 /** ⏮ ▶ ⏭. Owns the isPlaying subscription so the full player root doesn't. */
 const Transport = memo(function Transport(): ReactElement {
-  const isPlaying = usePlayerStore((s) => s.isPlaying);
-  const pause = usePlayerStore((s) => s.pause);
-  const resume = usePlayerStore((s) => s.resume);
-  const onPrev = usePlayerStore((s) => s.prev);
-  const onNext = usePlayerStore((s) => s.next);
-  const onPlayPause = isPlaying ? pause : resume;
+  const isPlaying = usePlayerView(VIEW.isPlaying);
+  const transport = useTransport();
+  const onPrev = transport.prev;
+  const onNext = transport.next;
+  const onPlayPause = isPlaying ? transport.pause : transport.play;
   const PlayIcon = isPlaying ? Pause : Play;
-  const press = (fn: () => Promise<void>, style: Haptics.ImpactFeedbackStyle): (() => void) => (): void => {
+  const press = (fn: () => void, style: Haptics.ImpactFeedbackStyle): (() => void) => (): void => {
     haptic(style);
-    void fn();
+    fn();
   };
   const ripple = { color: '#FFFFFF1F', borderless: true, radius: 28 };
   return (
@@ -203,9 +192,6 @@ const styles = StyleSheet.create({
     maxWidth: '100%',
   },
   remoteText: { color: '#B39DFF', fontSize: 13, fontWeight: '600', flexShrink: 1 },
-  scrobbledSlot: { height: 18, marginTop: 4, justifyContent: 'center' },
-  scrobbled: { flexDirection: 'row', alignItems: 'center', gap: 4 },
-  scrobbledText: { color: '#666', fontSize: 12 },
   transport: {
     flexDirection: 'row',
     alignItems: 'center',

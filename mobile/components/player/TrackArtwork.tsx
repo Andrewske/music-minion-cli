@@ -13,6 +13,18 @@ export function getArtworkUrl(trackId: number): string {
   return `${getDefaultApiClient().getBaseUrl()}/tracks/${trackId}/artwork`;
 }
 
+/**
+ * Null before the API client exists: a cold start into a restored local
+ * queue renders the player bar before the root layout creates the client.
+ */
+function artworkUriOrNull(trackId: number): string | null {
+  try {
+    return getArtworkUrl(trackId);
+  } catch {
+    return null;
+  }
+}
+
 interface TrackArtworkProps {
   trackId: number;
   size: number;
@@ -27,7 +39,8 @@ interface TrackArtworkProps {
 export const TrackArtwork = memo(function TrackArtwork({ trackId, size, radius, label }: TrackArtworkProps): ReactElement {
   const [failedId, setFailedId] = useState<number | null>(null);
   const box = { width: size, height: size, borderRadius: radius };
-  if (failedId === trackId) {
+  const uri = artworkUriOrNull(trackId);
+  if (failedId === trackId || uri === null) {
     return (
       <View style={[styles.tile, box]} accessibilityLabel={label}>
         <Music size={Math.round(size * 0.4)} color="#555" strokeWidth={1.75} />
@@ -36,7 +49,7 @@ export const TrackArtwork = memo(function TrackArtwork({ trackId, size, radius, 
   }
   return (
     <Image
-      source={{ uri: getArtworkUrl(trackId) }}
+      source={{ uri }}
       style={[styles.tile, box]}
       resizeMode="cover"
       accessibilityLabel={label}

@@ -19,7 +19,7 @@ from ..domain.library.models import Track
 
 
 # Database schema version for migrations
-SCHEMA_VERSION = 78  # bucket_rank_applications (organizer bulk ELO)
+SCHEMA_VERSION = 82  # open radio_history rows carry no end_reason (column DEFAULT was 'skip')
 
 
 # Initial top 50 curated emojis for music reactions
@@ -875,6 +875,77 @@ def _migrate_v78_bucket_rank_applications(conn) -> None:
         CREATE INDEX IF NOT EXISTS idx_bucket_rank_apps_playlist
         ON bucket_rank_applications(playlist_id, created_at DESC)
     """)
+
+
+def _migrate_v79_offline_command_receipts(conn) -> None:
+    """One row per offline outbox command, keyed by the client's command id.
+
+    The receipt is inserted in the same transaction as the command's DB writes,
+    so a replayed id returns the stored outcome instead of applying twice.
+    """
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS offline_command_receipts (
+            command_id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            payload_hash TEXT NOT NULL,
+            status TEXT NOT NULL,
+            result_json TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            applied_at TIMESTAMP
+        )
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_offline_command_receipts_created
+        ON offline_command_receipts(created_at)
+    """)
+
+
+def _migrate_v80_radio_history_imported(conn) -> None:
+    """Flag plays imported from the phone so live dedup never reuses them.
+
+    start_play() reuses a recent row of the same track as the live history id
+    and end_play() then overwrites its end time, so an imported (completed,
+    phone-timed) row must be invisible to that lookup.
+    """
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(radio_history)")}
+    # No table (partial test schemas): nothing to flag.
+    if columns and "imported" not in columns:
+        conn.execute(
+            "ALTER TABLE radio_history ADD COLUMN imported INTEGER NOT NULL DEFAULT 0"
+        )
+
+
+def _migrate_v81_radio_history_client_play_id(conn) -> None:
+    """Phone play id on imported rows; unique, so a play imports at most once.
+
+    Receipts expire after 90 days; this makes `play.record` idempotent forever,
+    so a phone that re-appends an already delivered play never doubles it.
+    """
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(radio_history)")}
+    if not columns:
+        return  # partial test schemas
+    if "client_play_id" not in columns:
+        conn.execute("ALTER TABLE radio_history ADD COLUMN client_play_id TEXT")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_radio_history_client_play_id"
+        " ON radio_history(client_play_id) WHERE client_play_id IS NOT NULL"
+    )
+
+
+def _migrate_v82_open_history_end_reason(conn) -> None:
+    """Open live plays (no ended_at) carry no end reason.
+
+    end_reason was added with DEFAULT 'skip', so a play still running (or
+    never closed) read as a skip with position_ms 0. start_play() now inserts
+    NULL; this clears the default from rows that were never closed.
+    """
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(radio_history)")}
+    if "end_reason" not in columns:
+        return  # partial test schemas
+    conn.execute(
+        "UPDATE radio_history SET end_reason = NULL"
+        " WHERE ended_at IS NULL AND imported = 0 AND end_reason = 'skip'"
+    )
 
 
 def _migrate_v64_track_predictions(conn) -> None:
@@ -3902,6 +3973,38 @@ def migrate_database(conn, current_version: int) -> None:
         conn.execute("RELEASE SAVEPOINT migrate_v78")
         conn.commit()
         logger.info("  ✓ Migration to v78 complete: bucket_rank_applications")
+
+    if current_version < 79:
+        logger.info("Running migration to v79: offline command receipts...")
+        conn.execute("SAVEPOINT migrate_v79")
+        _migrate_v79_offline_command_receipts(conn)
+        conn.execute("RELEASE SAVEPOINT migrate_v79")
+        conn.commit()
+        logger.info("  ✓ Migration to v79 complete: offline_command_receipts")
+
+    if current_version < 80:
+        logger.info("Running migration to v80: radio_history.imported...")
+        conn.execute("SAVEPOINT migrate_v80")
+        _migrate_v80_radio_history_imported(conn)
+        conn.execute("RELEASE SAVEPOINT migrate_v80")
+        conn.commit()
+        logger.info("  ✓ Migration to v80 complete: radio_history.imported")
+
+    if current_version < 81:
+        logger.info("Running migration to v81: radio_history.client_play_id...")
+        conn.execute("SAVEPOINT migrate_v81")
+        _migrate_v81_radio_history_client_play_id(conn)
+        conn.execute("RELEASE SAVEPOINT migrate_v81")
+        conn.commit()
+        logger.info("  ✓ Migration to v81 complete: radio_history.client_play_id")
+
+    if current_version < 82:
+        logger.info("Running migration to v82: open radio_history end_reason...")
+        conn.execute("SAVEPOINT migrate_v82")
+        _migrate_v82_open_history_end_reason(conn)
+        conn.execute("RELEASE SAVEPOINT migrate_v82")
+        conn.commit()
+        logger.info("  ✓ Migration to v82 complete: open plays have no end_reason")
 
 
 def ensure_schema_not_newer(conn: sqlite3.Connection, db_path: Path) -> None:

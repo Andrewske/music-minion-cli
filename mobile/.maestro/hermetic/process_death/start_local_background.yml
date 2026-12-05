@@ -1,0 +1,39 @@
+# Process death, part 1 of 2 (driven by mobile/scripts/e2e-process-death.sh;
+# not meaningful on its own). Play online, go offline so the phone owns
+# playback locally, skip to the next track (a play the phone records itself;
+# the takeover item belongs to the server), let it pass 0:20 (several native
+# progress checkpoints), then background the app with local playback running.
+appId: com.musicminion.app
+---
+- setAirplaneMode: disabled
+- launchApp
+- extendedWaitUntil:
+    visible:
+      id: "nav-open"
+    timeout: 30000
+- runFlow:
+    file: ../../subflows/play_search_track.yml
+    env:
+      QUERY: "Zouth"
+- setAirplaneMode: enabled
+# Device transfer hides once local owns playback (WS down + 10 s debounce).
+- extendedWaitUntil:
+    notVisible:
+      id: "now-playing-devices"
+    timeout: 90000
+- tapOn:
+    id: "now-playing-next"
+- extendedWaitUntil:
+    visible:
+      id: "now-playing-queue-info"
+      text: ${(output.startIndex + 1) + ' / .* in queue'}
+    timeout: 15000
+- extendedWaitUntil:
+    visible:
+      id: "seek-position"
+      text: "0:[2-5][0-9]"
+    timeout: 60000
+- assertVisible:
+    id: "now-playing-play-pause"
+    text: "Pause"
+- pressKey: Home

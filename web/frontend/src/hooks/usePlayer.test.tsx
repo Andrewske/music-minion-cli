@@ -39,7 +39,6 @@ beforeEach(() => {
     currentContext: null,
     positionMs: 0,
     trackStartedAt: null,
-    scrobbledThisPlaythrough: false,
     lastSeekAt: 0,
     activeDeviceId: 'test-device-123',
     playbackError: null,

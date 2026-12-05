@@ -48,3 +48,8 @@ export function organizeSubtitle(playlist: Playlist): string {
   const size = playlist.track_count === 1 ? '1 track' : `${playlist.track_count} tracks`;
   return `${playlist.type === 'smart' ? 'Smart' : 'Manual'} · ${size}`;
 }
+
+/** Toast detail from a thrown value. */
+export function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}

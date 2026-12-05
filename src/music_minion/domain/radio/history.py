@@ -5,6 +5,7 @@ Provides functions for querying radio_history table with filtering,
 pagination, and aggregation for stats and analytics.
 """
 
+import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Optional
@@ -57,16 +58,20 @@ def should_skip_duplicate_play(
 
 
 def _get_last_play(conn, track_id: int) -> Optional[tuple[int, datetime]]:
-    """Return (history_id, started_at) of the most recent play of a track, or None."""
+    """(history_id, started_at) of the track's most recent LIVE play, or None.
+
+    Imported plays (recorded on the phone) are skipped: reusing one as a live
+    history id would let end_play() overwrite its real end time and duration.
+    """
     cursor = conn.execute(
         """
         SELECT id, started_at
         FROM radio_history
-        WHERE track_id = ?
+        WHERE track_id = ? AND imported = 0
         ORDER BY started_at DESC, id DESC
         LIMIT 1
         """,
-        (track_id,)
+        (track_id,),
     )
     row = cursor.fetchone()
     if row is None:
@@ -105,35 +110,103 @@ def start_play(
                 )
                 return last_id
 
+        # end_reason NULL: the column defaults to 'skip' (v38), which made an
+        # open play read as a skipped one until end_play() closed it.
         cursor = conn.execute(
             """
-            INSERT INTO radio_history (track_id, source_type, started_at)
-            VALUES (?, ?, datetime('now'))
+            INSERT INTO radio_history (track_id, source_type, started_at, end_reason)
+            VALUES (?, ?, datetime('now'), NULL)
             """,
-            (track_id, source_type)
+            (track_id, source_type),
         )
         conn.commit()
         return cursor.lastrowid
 
 
-def end_play(history_id: int, duration_ms: int, reason: str = "skip") -> None:
-    """Update history entry with end time, listening duration, and end reason.
+def end_play(
+    history_id: int,
+    duration_ms: int,
+    reason: str = "skip",
+    ended_at: datetime | None = None,
+) -> None:
+    """Close a live history entry with end time, listening duration and reason.
 
     Args:
         history_id: ID of the history entry to close
         duration_ms: Total time spent listening in milliseconds (accounts for seeking)
-        reason: Why playback ended - 'skip', 'completed', or 'new_play'
+        reason: Why playback ended - 'skip', 'completed', 'new_play', ...
+        ended_at: When it ended (another device took over earlier). Defaults to
+            now. Never earlier than the row's started_at.
+
+    Imported rows are never touched, even if a stale id points at one.
     """
+    end_text = to_history_timestamp(ended_at or _utc_now())
     with get_db_connection() as conn:
         conn.execute(
             """
             UPDATE radio_history
-            SET ended_at = datetime('now'), position_ms = ?, end_reason = ?
-            WHERE id = ?
+            SET ended_at = MAX(?, started_at), position_ms = ?, end_reason = ?
+            WHERE id = ? AND imported = 0
             """,
-            (duration_ms, reason, history_id)
+            (end_text, duration_ms, reason, history_id),
         )
         conn.commit()
+
+
+def to_history_timestamp(dt: datetime) -> str:
+    """Render a datetime as radio_history's naive-UTC text ('YYYY-MM-DD HH:MM:SS').
+
+    Same shape SQLite's datetime('now') writes for live plays, so imported and
+    live rows sort and filter together. Naive input is taken as UTC.
+    """
+    utc = dt if dt.tzinfo is None else dt.astimezone(UTC).replace(tzinfo=None)
+    return utc.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def import_play(
+    conn: sqlite3.Connection,
+    track_id: int,
+    started_at: datetime,
+    ended_at: datetime,
+    listened_ms: int,
+    reason: str,
+    source_type: str,
+    client_play_id: str | None = None,
+) -> int:
+    """Insert one completed play with explicit times. Returns the history id.
+
+    For plays recorded elsewhere (the phone offline). Unlike start_play/end_play
+    it skips the 15-minute dedup and does not commit: it runs inside the
+    caller's transaction. The row is flagged `imported`, so live
+    start_play()/end_play() never reuse or rewrite it. With `client_play_id`
+    (the phone's play id, unique) a play already imported returns its
+    existing row instead of a second one.
+    """
+    if client_play_id is not None:
+        existing = conn.execute(
+            "SELECT id FROM radio_history WHERE client_play_id = ?", (client_play_id,)
+        ).fetchone()
+        if existing is not None:
+            return int(existing[0])
+    cursor = conn.execute(
+        """
+        INSERT INTO radio_history
+            (track_id, source_type, started_at, ended_at, position_ms, end_reason,
+             imported, client_play_id)
+        VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+        """,
+        (
+            track_id,
+            source_type,
+            to_history_timestamp(started_at),
+            to_history_timestamp(ended_at),
+            listened_ms,
+            reason,
+            client_play_id,
+        ),
+    )
+    assert cursor.lastrowid is not None
+    return cursor.lastrowid
 
 
 # NOTE: position_ms column stores DURATION (actual listening time), not position.
@@ -252,8 +325,7 @@ def get_history_entries(
             entries.append(entry)
 
         logger.debug(
-            f"Retrieved {len(entries)} history entries "
-            f"(limit={limit}, offset={offset})"
+            f"Retrieved {len(entries)} history entries (limit={limit}, offset={offset})"
         )
         return entries
 
@@ -278,7 +350,7 @@ def get_stats(days: int = 30) -> Stats:
             FROM radio_history
             WHERE DATE(started_at) >= ?
             """,
-            (start_date.isoformat(),)
+            (start_date.isoformat(),),
         )
         row = cursor.fetchone()
         return Stats(
@@ -355,10 +427,7 @@ def get_most_played_tracks(
             )
             stats.append(stat)
 
-        logger.debug(
-            f"Retrieved {len(stats)} top tracks "
-            f"(days={days}, limit={limit})"
-        )
+        logger.debug(f"Retrieved {len(stats)} top tracks (days={days}, limit={limit})")
         return stats
 
 

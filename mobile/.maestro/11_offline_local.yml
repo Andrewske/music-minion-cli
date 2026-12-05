@@ -1,0 +1,138 @@
+# Offline local playback (offline plan Phase 2).
+#
+# Preconditions (not automatable from Maestro):
+#   - The emulator holds the Zouth search results' files under
+#     /sdcard/Music/EDM/... (same relpaths as the backend's library_relpath),
+#     and Settings > Local music points at /sdcard/Music (indexed).
+#   - Hermetic snapshot backend at 10.0.2.2:8642 (see the mobile-e2e skill).
+#
+# Flow: play online (server owns playback) -> airplane mode -> the phone takes
+# over locally without restarting (Device button disappears) -> next, prev and
+# a natural transition work with no server -> kill + relaunch offline resumes
+# the local queue -> reconnect shows "Resume on server", which hands back.
+appId: com.musicminion.app
+---
+- setAirplaneMode: disabled
+- launchApp
+- extendedWaitUntil:
+    visible:
+      id: "nav-open"
+    timeout: 30000
+- runFlow:
+    file: subflows/play_search_track.yml
+    env:
+      QUERY: "Zouth"
+- assertVisible:
+    id: "now-playing-devices"
+- copyTextFrom:
+    id: "now-playing-title"
+- runScript:
+    file: scripts/copied-as-regex.js
+    env:
+      KEY: "firstTitle"
+
+# ── server lost mid-play: takeover ─────────────────────────────────────
+- setAirplaneMode: enabled
+# Device transfer hides once local owns playback (WS down + 10 s debounce).
+- extendedWaitUntil:
+    notVisible:
+      id: "now-playing-devices"
+    timeout: 90000
+# Same track, still playing: nothing restarted.
+- assertVisible:
+    id: "now-playing-title"
+    text: ${output.firstTitle}
+- assertVisible:
+    id: "now-playing-queue-info"
+    text: ${output.startIndex + ' / ' + output.queueLength + ' in queue'}
+
+# ── next (offline) ─────────────────────────────────────────────────────
+- tapOn:
+    id: "now-playing-next"
+- extendedWaitUntil:
+    visible:
+      id: "now-playing-queue-info"
+      text: ${(output.startIndex + 1) + ' / .* in queue'}
+    timeout: 15000
+- assertNotVisible:
+    id: "now-playing-title"
+    text: ${output.firstTitle}
+- extendedWaitUntil:
+    visible:
+      id: "seek-position"
+      text: "0:0[3-9]|0:[1-5][0-9]"
+    timeout: 30000
+
+# ── prev within 3 s of the start goes back (offline) ───────────────────
+- tapOn:
+    id: "seek-slider"
+    point: "0%,50%"
+- tapOn:
+    id: "now-playing-prev"
+- extendedWaitUntil:
+    visible:
+      id: "now-playing-title"
+      text: ${output.firstTitle}
+    timeout: 15000
+
+# ── natural transition (native queue, offline) ─────────────────────────
+- tapOn:
+    id: "seek-slider"
+    point: "98%,50%"
+- extendedWaitUntil:
+    visible:
+      id: "now-playing-queue-info"
+      text: ${(output.startIndex + 1) + ' / .* in queue'}
+    timeout: 60000
+- extendedWaitUntil:
+    visible:
+      id: "seek-position"
+      text: "0:0[3-9]|0:[1-5][0-9]"
+    timeout: 45000
+- copyTextFrom:
+    id: "now-playing-title"
+- runScript:
+    file: scripts/copied-as-regex.js
+    env:
+      KEY: "secondTitle"
+
+# ── kill + relaunch offline: the local queue comes back ────────────────
+- stopApp
+- launchApp
+- extendedWaitUntil:
+    visible:
+      id: "player-track-title"
+      text: ${output.secondTitle}
+    timeout: 30000
+- tapOn:
+    id: "player-play-pause"
+- tapOn:
+    id: "player-bar-expand"
+- extendedWaitUntil:
+    visible:
+      id: "now-playing-queue-info"
+      text: ${(output.startIndex + 1) + ' / .* in queue'}
+    timeout: 15000
+- extendedWaitUntil:
+    visible:
+      id: "seek-position"
+      text: "0:[1-5][0-9]|[1-9]:[0-5][0-9]"
+    timeout: 45000
+
+# ── reconnect: no automatic handoff; Resume on server hands back ───────
+- setAirplaneMode: disabled
+- extendedWaitUntil:
+    visible:
+      id: "resume-on-server"
+    timeout: 90000
+- assertNotVisible:
+    id: "now-playing-devices"
+- tapOn:
+    id: "resume-on-server"
+- extendedWaitUntil:
+    visible:
+      id: "now-playing-devices"
+    timeout: 30000
+- assertVisible:
+    id: "now-playing-title"
+    text: ${output.secondTitle}

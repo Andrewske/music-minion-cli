@@ -14,6 +14,7 @@ import requests
 
 from ..waveform import has_cached_waveform, generate_waveform, get_waveform_path, get_waveform_cache_dir, fetch_soundcloud_waveform
 from ..deps import get_db, get_config
+from ..library_relpath import compute_library_relpath, configured_library_roots
 from ..soundcloud_auth import get_web_provider_state
 from music_minion.core.config import Config
 from music_minion.core.database import get_db_connection
@@ -133,7 +134,7 @@ async def search_tracks(q: str, limit: int = 20, db=Depends(get_db)) -> list[dic
     query = f"%{q}%"
     cursor = db.execute(
         """
-        SELECT id, title, artist, album
+        SELECT id, title, artist, album, local_path
         FROM tracks
         WHERE (title LIKE ? COLLATE NOCASE OR artist LIKE ? COLLATE NOCASE)
           AND local_path IS NOT NULL
@@ -141,7 +142,18 @@ async def search_tracks(q: str, limit: int = 20, db=Depends(get_db)) -> list[dic
         """,
         (query, query, limit),
     )
-    return [dict(row) for row in cursor.fetchall()]
+    return [_public_track_row(dict(row)) for row in cursor.fetchall()]
+
+
+def _public_track_row(row: dict) -> dict:
+    """Swap the absolute `local_path` for the library-relative path."""
+    local_path = row.pop("local_path", None)
+    return {
+        **row,
+        "library_relpath": compute_library_relpath(
+            local_path, configured_library_roots()
+        ),
+    }
 
 
 TRACK_LOOKUP_MAX_IDS: int = 5000
@@ -156,20 +168,24 @@ class TrackLookupItem(BaseModel):
     id: int
     title: str | None
     artist: str | None
+    library_relpath: str | None = None
+    duration: float | None = None
 
 
 def lookup_track_names(db_conn: sqlite3.Connection, track_ids: list[int]) -> list[dict]:
-    """Return {id, title, artist} for each existing track id, in request order."""
+    """Return {id, title, artist, library_relpath, duration} per existing id, in request order."""
     unique_ids = list(dict.fromkeys(track_ids))
     found: dict[int, dict] = {}
     for start in range(0, len(unique_ids), _LOOKUP_CHUNK_SIZE):
         chunk = unique_ids[start : start + _LOOKUP_CHUNK_SIZE]
         placeholders = ",".join("?" * len(chunk))
         cursor = db_conn.execute(
-            f"SELECT id, title, artist FROM tracks WHERE id IN ({placeholders})",
+            f"SELECT id, title, artist, duration, local_path FROM tracks WHERE id IN ({placeholders})",
             chunk,
         )
-        found.update({row["id"]: dict(row) for row in cursor.fetchall()})
+        found.update(
+            {row["id"]: _public_track_row(dict(row)) for row in cursor.fetchall()}
+        )
     return [found[tid] for tid in unique_ids if tid in found]
 
 
@@ -572,14 +588,3 @@ async def list_folders(
         logger.exception("Failed to list folders")
         raise HTTPException(status_code=500, detail=str(e))
 
-
-class ScrobbleRequest(BaseModel):
-    played_ms: int
-
-
-@router.post("/tracks/{track_id}/scrobble")
-async def scrobble_track(track_id: int, request: ScrobbleRequest, db=Depends(get_db)):
-    cursor = db.execute("SELECT id FROM tracks WHERE id = ?", (track_id,))
-    if not cursor.fetchone():
-        raise HTTPException(404, "Track not found")
-    return {"ok": True}

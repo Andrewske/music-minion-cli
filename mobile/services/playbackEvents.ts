@@ -5,8 +5,9 @@
  * WHY ONE MODULE (dedupe decision): RNTP's Android layer delivers each event
  * to EXACTLY ONE JS path — the foreground NativeEventEmitter when the app
  * process is foregrounded, or the 'TrackPlayerServiceBridge' headless task
- * when backgrounded (see @rntp/player android ReactApplicationContextExt.kt:
- * emitEvent() branches on isAppOnForeground()). So neither path can be
+ * when backgrounded (see @rntp/player android EventBroker.kt: a registered
+ * background handler receives every event while the app is backgrounded).
+ * So neither path can be
  * dropped: the foreground listener never fires while backgrounded and vice
  * versa. Both entry points (usePlaybackEngine's listeners and the background handler
  * in services/playback.ts) therefore delegate HERE, so end/error logic exists
@@ -35,7 +36,8 @@ import {
   type PlayerStore,
 } from '@music-minion/shared';
 import { usePlayerStore } from '../stores/playerStore';
-import { resolveStreamUrl } from './e2eHooks';
+import { dropFailedLocalFile, loadedLocalSource, resolveStreamSource } from './playbackSource';
+import { handleLocalPlaybackEvent, localOwnsPlayback, routeByOwner } from '../stores/localPlayer';
 
 /** Same physical event surfacing twice (dual listeners, fg/bg edge) lands well inside this. */
 const DEDUPE_WINDOW_MS = 1_000;
@@ -65,6 +67,27 @@ export function resetRetryTracking(): void {
   retriedTrackId = null;
 }
 
+/** Re-set the current media item with `url`; returns false if RNTP threw. */
+function reloadCurrentTrack(store: PlayerStore, url: string): boolean {
+  const track = store.currentTrack;
+  if (!track) return false;
+  retryIssuedAt = Date.now();
+  try {
+    TrackPlayer.setMediaItem({
+      mediaId: String(track.id),
+      url,
+      title: track.title,
+      artist: track.artist ?? 'Unknown Artist',
+      duration: track.duration,
+      artworkUrl: getArtworkUrl(track.id),
+    });
+    if (store.isPlaying) TrackPlayer.play();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Retry the SAME track once by re-setting the media item. The cache-buster
  * forces a fresh request through the backend proxy → fresh signed SoundCloud
@@ -73,22 +96,28 @@ export function resetRetryTracking(): void {
 function retryCurrentTrack(store: PlayerStore): void {
   const track = store.currentTrack;
   if (!track) return;
-  retryIssuedAt = Date.now();
-  try {
-    TrackPlayer.setMediaItem({
-      mediaId: String(track.id),
-      url: `${resolveStreamUrl(track.id)}?retry=${Date.now()}`,
-      title: track.title,
-      artist: track.artist ?? 'Unknown Artist',
-      duration: track.duration,
-      artworkUrl: getArtworkUrl(track.id),
-    });
-    if (store.isPlaying) TrackPlayer.play();
-  } catch {
-    // Retry mechanics failed outright — surface and fall through to skip path
-    store.setPlaybackError(`Failed to load: ${track.title}`);
-    scheduleSkip(track.id);
-  }
+  const url = `${resolveStreamSource(track.id).url}?retry=${Date.now()}`;
+  if (reloadCurrentTrack(store, url)) return;
+  // Retry mechanics failed outright — surface and fall through to skip path
+  store.setPlaybackError(`Failed to load: ${track.title}`);
+  scheduleSkip(track.id);
+}
+
+/**
+ * An on-device file failed (moved/replaced by Syncthing, revoked grant,
+ * unsupported codec). Not a server problem, so no reauth probe and no error
+ * window entry: forget the file and stream the track once instead. A stream
+ * failure after this goes through the normal policy.
+ */
+function fallBackFromLocalFile(trackId: number | null): boolean {
+  const local = loadedLocalSource(trackId);
+  if (!local || trackId === null || !local.relpath) return false;
+  dropFailedLocalFile(local.relpath);
+  const store = usePlayerStore.getState();
+  if (reloadCurrentTrack(store, resolveStreamSource(trackId).url)) return true;
+  store.setPlaybackError(`Failed to load: ${store.currentTrack?.title ?? 'Unknown'}`);
+  scheduleSkip(trackId);
+  return true;
 }
 
 function scheduleSkip(erroredTrackId: number | null): void {
@@ -98,6 +127,8 @@ function scheduleSkip(erroredTrackId: number | null): void {
     // Re-read state at FIRE time: if the server pruned this dead track
     // (playback:state broadcast with pruned_track_id) it already advanced —
     // firing next() too would double-advance past a good track.
+    // Local took over while the timer ran: the server queue no longer drives RNTP.
+    if (localOwnsPlayback()) return;
     const store = usePlayerStore.getState();
     if (shouldSuppressPrunedSkip(erroredTrackId, store.lastPrunedTrackId, store.lastPrunedAt, Date.now())) {
       return;
@@ -106,15 +137,14 @@ function scheduleSkip(erroredTrackId: number | null): void {
   }, SKIP_DELAY_MS);
 }
 
-function handleEnded(now: number): void {
-  if (now - lastEndedHandledAt < DEDUPE_WINDOW_MS) return;
+function handleEnded(now: number): Promise<void> {
+  if (now - lastEndedHandledAt < DEDUPE_WINDOW_MS) return Promise.resolve();
   lastEndedHandledAt = now;
 
   const store = usePlayerStore.getState();
   // Comparison mode drives its own A/B switching
-  if (store.currentContext?.type !== 'comparison') {
-    store.next();
-  }
+  if (store.currentContext?.type === 'comparison') return Promise.resolve();
+  return store.next();
 }
 
 /**
@@ -128,14 +158,15 @@ function isDuplicateError(now: number): boolean {
   return now - lastErrorHandledAt < DEDUPE_WINDOW_MS && lastErrorHandledAt > retryIssuedAt;
 }
 
-function handleError(now: number): void {
-  if (isDuplicateError(now)) return;
+function handleError(now: number): Promise<void> {
+  if (isDuplicateError(now)) return Promise.resolve();
   lastErrorHandledAt = now;
 
   // Capture the errored track id NOW — a server prune may advance
   // currentTrack while the reauth probe is in flight.
   const trackId = usePlayerStore.getState().currentTrack?.id ?? null;
-  void resolvePlaybackError(trackId, now);
+  if (fallBackFromLocalFile(trackId)) return Promise.resolve();
+  return resolvePlaybackError(trackId, now);
 }
 
 /**
@@ -149,6 +180,8 @@ async function resolvePlaybackError(trackId: number | null, now: number): Promis
     usePlayerStore.getState().setPlaybackError(SOUNDCLOUD_REAUTH_MESSAGE);
     return;
   }
+  // The probe can take seconds: a takeover meanwhile owns RNTP now.
+  if (localOwnsPlayback()) return;
   applyErrorPolicy(trackId, now);
 }
 
@@ -179,24 +212,35 @@ function applyErrorPolicy(trackId: number | null, now: number): void {
  * Process one RNTP event. Safe to call from BOTH the foreground listeners and
  * the background headless handler — timestamp guards make it idempotent per
  * physical event.
+ *
+ * Returns the advance / error-resolution work so the background handler can
+ * await it: RNTP 5.12+ holds a wakelock (up to 5s) only while the returned
+ * promise is pending; discarded work can freeze until the app is reopened.
+ * Never rejects (store.next() and the probe swallow their own errors).
  */
-export function handlePlaybackEvent(event: BackgroundEvent): void {
+export function handlePlaybackEvent(event: BackgroundEvent): Promise<void> {
+  // Local mode: the local driver owns every event (incl. an Ended that raced
+  // the takeover, which advances the local queue instead of POSTing /next).
+  // Routed after the local restore: a backlogged event replayed into a
+  // freshly booted (headless) runtime must reach the persisted owner.
+  return routeByOwner(() => handleLocalPlaybackEvent(event), () => handleServerEvent(event));
+}
+
+function handleServerEvent(event: BackgroundEvent): Promise<void> {
   switch (event.type) {
     case Event.PlaybackStateChanged: {
       if (event.state === PlaybackState.Ready) {
         // Successful load — sliding error window self-recovers (web: canplay)
         errorWindow = clearErrorWindow();
       } else if (event.state === PlaybackState.Ended) {
-        handleEnded(Date.now());
+        return handleEnded(Date.now());
       }
-      break;
+      return Promise.resolve();
     }
-    case Event.PlaybackError: {
-      handleError(Date.now());
-      break;
-    }
+    case Event.PlaybackError:
+      return handleError(Date.now());
     default:
-      break;
+      return Promise.resolve();
   }
 }
 
@@ -209,14 +253,27 @@ export function registerForegroundPlaybackListeners(): void {
   if (foregroundListenersRegistered) return;
   foregroundListenersRegistered = true;
 
-  TrackPlayer.addEventListener(Event.PlaybackStateChanged, (event) => {
-    handlePlaybackEvent({ type: Event.PlaybackStateChanged, state: event.state });
-  });
-  TrackPlayer.addEventListener(Event.PlaybackError, (event) => {
+  // Listeners return the work promise (RNTP 5.12+ awaits it while backgrounded
+  // when no background handler is registered; ignored in the foreground).
+  TrackPlayer.addEventListener(Event.PlaybackStateChanged, (event) =>
+    handlePlaybackEvent({ type: Event.PlaybackStateChanged, state: event.state })
+  );
+  TrackPlayer.addEventListener(Event.PlaybackError, (event) =>
     handlePlaybackEvent({
       type: Event.PlaybackError,
       code: event.code,
       message: event.message,
-    });
-  });
+    })
+  );
+  // Local mode only (server mode ignores them): native queue transitions,
+  // play/pause for play recording, 5 s progress checkpoints.
+  TrackPlayer.addEventListener(Event.MediaItemTransition, (event) =>
+    handlePlaybackEvent({ type: Event.MediaItemTransition, ...event })
+  );
+  TrackPlayer.addEventListener(Event.IsPlayingChanged, (event) =>
+    handlePlaybackEvent({ type: Event.IsPlayingChanged, ...event })
+  );
+  TrackPlayer.addEventListener(Event.PlaybackProgressUpdated, (event) =>
+    handlePlaybackEvent({ type: Event.PlaybackProgressUpdated, ...event })
+  );
 }

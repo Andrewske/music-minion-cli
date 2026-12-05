@@ -1,6 +1,8 @@
 /**
  * Home / Track Browser — search tracks, tap to play.
  * FlatList with performance tuning for large libraries.
+ * Offline (API unreachable or manual Offline mode): the prepared playlists
+ * instead, since search and the server queue can't load.
  */
 import { useState, useCallback, useMemo, useRef } from 'react';
 import type { ReactElement } from 'react';
@@ -16,17 +18,43 @@ import { useQuery } from '@tanstack/react-query';
 import { searchTracks } from '@music-minion/shared';
 import type { Track } from '@music-minion/shared';
 import { usePlayerStore } from '../../stores/playerStore';
+import { playFromContext } from '../../stores/localPlayer';
 import { X } from 'lucide-react-native';
 import { TrackCard } from '../../components/tracks/TrackCard';
 import { TrackActionSheet } from '../../components/tracks/TrackActionSheet';
 import { useTrackActions } from '../../hooks/useTrackActions';
 import { ScreenHeader } from '../../components/ScreenHeader';
+import { AvailableOfflineRow, PreparedPlaylistsList } from '../../components/offline/PreparedPlaylistsList';
+import { selectHomeView } from '../../features/offline/prepared-playlists/preparedPlaylists';
+import { useConnectivityStore } from '../../stores/offlineStores';
 
 export default function HomeScreen(): ReactElement {
+  const view = useConnectivityStore(selectHomeView);
+  const [showPrepared, setShowPrepared] = useState(false);
+  if (view === 'offline') {
+    return (
+      <View className="flex-1 bg-background">
+        <ScreenHeader title="Home" />
+        <PreparedPlaylistsList />
+      </View>
+    );
+  }
+  if (showPrepared) {
+    return (
+      <View className="flex-1 bg-background">
+        <ScreenHeader title="Available offline" onBack={() => setShowPrepared(false)} />
+        <PreparedPlaylistsList />
+      </View>
+    );
+  }
+  return <OnlineHome onShowPrepared={() => setShowPrepared(true)} />;
+}
+
+function OnlineHome({ onShowPrepared }: { onShowPrepared: () => void }): ReactElement {
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const { currentTrack, play } = usePlayerStore();
+  const { currentTrack } = usePlayerStore();
 
   const handleSearch = useCallback((text: string) => {
     setSearchQuery(text);
@@ -57,6 +85,7 @@ export default function HomeScreen(): ReactElement {
             title: r.title,
             artist: r.artist ?? undefined,
             album: r.album ?? undefined,
+            library_relpath: r.library_relpath,
           })) ?? [])
         : queue,
     [isSearching, searchResults, queue]
@@ -69,11 +98,12 @@ export default function HomeScreen(): ReactElement {
       // rest of the results as an explicit id list — same pattern as the
       // artist page ('feed' context = play these ids in order).
       const trackIds = displayTracks.slice(index).map((t) => t.id);
-      play(track, { type: 'feed', track_ids: trackIds, shuffle: false });
+      void playFromContext(track, { type: 'feed', track_ids: trackIds, shuffle: false }, displayTracks);
     } else {
-      play(track, { type: 'track', start_index: index });
+      // Offline (API unreachable): starts the local player on these tracks.
+      void playFromContext(track, { type: 'track', start_index: index }, displayTracks);
     }
-  }, [play, isSearching, displayTracks]);
+  }, [isSearching, displayTracks]);
   const actions = useTrackActions(handlePlayTrack);
 
   const clearSearch = useCallback(() => {
@@ -111,6 +141,8 @@ export default function HomeScreen(): ReactElement {
           )}
         </View>
       </View>
+
+      {!isSearching && <AvailableOfflineRow onPress={onShowPrepared} />}
 
       {/* Section header */}
       <View className="px-4 py-2 flex-row justify-between items-center">

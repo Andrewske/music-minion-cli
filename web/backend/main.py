@@ -119,6 +119,7 @@ from .routers import (
     follow_suggestions,
     follow_connections,
     unfollow_suggestions,
+    offline,
 )
 from .routers.playlists import router as playlists_router
 
@@ -150,6 +151,7 @@ app.include_router(follow_sync.router)
 app.include_router(follow_suggestions.router)
 app.include_router(follow_connections.router)
 app.include_router(unfollow_suggestions.router)
+app.include_router(offline.router, prefix="/api", tags=["offline"])
 
 
 @app.get("/health")
@@ -157,13 +159,21 @@ def health_check() -> JSONResponse:
     """Healthy only if the DB answers; deploys roll back on a 503."""
     from music_minion.core.database import get_db_connection
 
+    from .server_identity import get_server_id
+
     try:
         with get_db_connection() as conn:
             conn.execute("SELECT 1 FROM schema_version LIMIT 1").fetchone()
     except sqlite3.Error as e:
         logger.exception("Health check: database unavailable")
         return JSONResponse({"status": "unhealthy", "error": str(e)}, status_code=503)
-    return JSONResponse({"status": "healthy"})
+    # A missing id must not fail deploys: clients treat null as "unknown server".
+    server_id: str | None = None
+    try:
+        server_id = get_server_id()
+    except OSError:
+        logger.exception("Health check: server_id file unreadable/unwritable")
+    return JSONResponse({"status": "healthy", "server_id": server_id})
 
 
 # Static file serving for production (must come after all API routes)
