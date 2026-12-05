@@ -14,6 +14,7 @@ import { ErrorBoundary } from './ErrorBoundary';
 import { StatsModal } from './StatsModal';
 import { ComparisonDeck } from './comparison/ComparisonDeck';
 import { ComparisonHeader, PickHistory, ShortcutHints } from './comparison/ComparisonChrome';
+import { SortExportButton } from './SortExportButton';
 
 interface ComparisonViewProps {
   /**
@@ -47,6 +48,8 @@ export function ComparisonView({ playlistId }: ComparisonViewProps = {}): JSX.El
   const playlistsQuery = usePlaylists();
   const playlists = playlistsQuery.data;
   const playlist = playlists?.find((p) => p.id === selectedPlaylistId);
+  const exportPlaylistId =
+    playlist?.type === 'manual' && playlist.library === 'local' ? playlist.id : undefined;
 
   const [isStatsModalOpen, setIsStatsModalOpen] = useState(false);
   useComparisonShortcuts(
@@ -116,6 +119,14 @@ export function ComparisonView({ playlistId }: ComparisonViewProps = {}): JSX.El
               </p>
             </div>
           )}
+          {exportPlaylistId !== undefined && (
+            <div className="mb-4 flex flex-col items-center">
+              <SortExportButton
+                playlistId={exportPlaylistId}
+                className="w-full flex items-center justify-center gap-2 rounded-lg border border-obsidian-accent text-obsidian-accent px-6 py-3 font-semibold hover:bg-obsidian-accent/10 transition-colors disabled:opacity-50"
+              />
+            </div>
+          )}
           <button
             onClick={() => {
               useComparisonStore.getState().reset();
@@ -175,6 +186,7 @@ export function ComparisonView({ playlistId }: ComparisonViewProps = {}): JSX.El
           canUndo={history.length > 0 && !decks.isBusy}
           onUndo={decks.undo}
           onOpenStats={() => setIsStatsModalOpen(true)}
+          exportPlaylistId={exportPlaylistId}
         />
 
         <div className={`flex flex-col gap-3 transition-opacity duration-150 ${decks.isBusy ? 'opacity-70' : ''}`}>

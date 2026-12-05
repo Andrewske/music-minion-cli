@@ -5,10 +5,11 @@ Supports exporting to M3U/M3U8 and Serato .crate formats.
 
 import csv
 import os
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from music_minion.domain.library.metadata import write_elo_to_file
 
@@ -182,6 +183,76 @@ def _serato_track_path(local_path: str, syncthing_config=None) -> str:
     if syncthing_config and syncthing_config.enabled:
         return syncthing_config.translate_to_windows(abs_path)
     return abs_path.lstrip("/")
+
+
+class PhoneExport(NamedTuple):
+    """Result of a phone (PowerAmp) M3U8 export."""
+
+    path: Path
+    exported: int
+    skipped: list[str]
+
+
+_ILLEGAL_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def _phone_file_name(playlist_name: str) -> str:
+    """Playlist name made safe for Android/Windows filesystems."""
+    return _ILLEGAL_FILENAME_CHARS.sub("", playlist_name).strip(" .") + ".m3u8"
+
+
+def _is_under_music_root(local_path: str | None, music_root: Path) -> bool:
+    """True when the file exists inside the Syncthing-shared music root."""
+    if not local_path:
+        return False
+    path = Path(local_path)
+    return path.is_file() and path.is_relative_to(music_root)
+
+
+def _phone_m3u8_lines(name: str, tracks: list[dict], folder: Path) -> list[str]:
+    """M3U8 lines with paths relative to the playlist file's folder."""
+    lines = ["#EXTM3U", f"#PLAYLIST:{name}"]
+    for t in tracks:
+        lines.append(
+            f"#EXTINF:{int(t.get('duration') or -1)},{t.get('artist')} - {t.get('title')}"
+        )
+        lines.append(os.path.relpath(t["local_path"], folder))
+    return lines
+
+
+def export_phone_m3u8(playlist_id: int, music_root: Path) -> PhoneExport:
+    """Write an M3U8 for PowerAmp next to the playlist's tracks.
+
+    The phone syncs only part of ~/Music (e.g. EDM/2026), so the file goes in
+    the deepest folder holding every track and its entries are relative to
+    it. The same file then resolves on the pi, the laptop and the phone.
+
+    Raises:
+        ValueError: If the playlist is missing or has no files under music_root
+    """
+    pl = get_playlist_by_id(playlist_id)
+    if not pl:
+        raise ValueError(f"Playlist with ID {playlist_id} not found")
+    all_tracks = get_playlist_tracks(playlist_id)
+    tracks = [
+        t for t in all_tracks if _is_under_music_root(t.get("local_path"), music_root)
+    ]
+    skipped = [
+        f"{t.get('artist')} - {t.get('title')} ({t.get('local_path') or 'no local file'})"
+        for t in all_tracks
+        if t not in tracks
+    ]
+    if not tracks:
+        raise ValueError(f"Playlist '{pl['name']}' has no files under {music_root}")
+    folder = Path(os.path.commonpath([Path(t["local_path"]).parent for t in tracks]))
+    out = folder / _phone_file_name(pl["name"])
+    tmp = out.with_suffix(".tmp")
+    tmp.write_text(
+        "\n".join(_phone_m3u8_lines(pl["name"], tracks, folder)) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(tmp, out)
+    return PhoneExport(out, len(tracks), skipped)
 
 
 def export_csv(

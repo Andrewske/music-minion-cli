@@ -2,6 +2,7 @@ import { Undo2 } from 'lucide-react';
 import type { ComparisonProgress } from '../../types';
 import type { ComparisonHistoryEntry } from '../../stores/comparisonStore';
 import { AutoplayToggle } from '../AutoplayToggle';
+import { SortExportButton } from '../SortExportButton';
 
 function Kbd({ children }: { children: string }): JSX.Element {
   return <kbd className="px-1.5 py-0.5 rounded-sm bg-white/10 text-[10px] text-white/60">{children}</kbd>;
@@ -14,6 +15,8 @@ interface ComparisonHeaderProps {
   canUndo: boolean;
   onUndo: () => void;
   onOpenStats: () => void;
+  /** Set for local manual playlists, which can be sorted + exported. */
+  exportPlaylistId?: number;
 }
 
 const chipClass =
@@ -43,6 +46,9 @@ export function ComparisonHeader(props: ComparisonHeaderProps): JSX.Element {
           <Undo2 className="w-3.5 h-3.5" /> Undo <span className="hidden md:inline"><Kbd>Z</Kbd></span>
         </button>
         <button type="button" className={chipClass} onClick={props.onOpenStats}>Stats</button>
+        {props.exportPlaylistId !== undefined && (
+          <SortExportButton playlistId={props.exportPlaylistId} className={chipClass} />
+        )}
         <AutoplayToggle />
       </div>
     </header>
