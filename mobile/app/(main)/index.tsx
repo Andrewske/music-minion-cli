@@ -91,19 +91,14 @@ function OnlineHome({ onShowPrepared }: { onShowPrepared: () => void }): ReactEl
     [isSearching, searchResults, queue]
   );
 
+  // Search results and queue rows both play "this row onward" as an explicit
+  // id list ('feed' context). The server resolves neither 'search' nor a
+  // 'track' context without ids (empty queue → 400 "No tracks in queue").
+  // Offline, playFromContext starts the local player on the same tracks.
   const handlePlayTrack = useCallback((track: Track, index: number) => {
-    if (isSearching) {
-      // Backend never implemented the 'search' context (resolves to an empty
-      // queue → 400 "No tracks in queue"). Queue the tapped result through the
-      // rest of the results as an explicit id list — same pattern as the
-      // artist page ('feed' context = play these ids in order).
-      const trackIds = displayTracks.slice(index).map((t) => t.id);
-      void playFromContext(track, { type: 'feed', track_ids: trackIds, shuffle: false }, displayTracks);
-    } else {
-      // Offline (API unreachable): starts the local player on these tracks.
-      void playFromContext(track, { type: 'track', start_index: index }, displayTracks);
-    }
-  }, [isSearching, displayTracks]);
+    const trackIds = displayTracks.slice(index).map((t) => t.id);
+    void playFromContext(track, { type: 'feed', track_ids: trackIds, shuffle: false }, displayTracks);
+  }, [displayTracks]);
   const actions = useTrackActions(handlePlayTrack);
 
   const clearSearch = useCallback(() => {

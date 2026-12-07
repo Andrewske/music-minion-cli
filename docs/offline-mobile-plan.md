@@ -451,3 +451,5 @@ One release APK from `fix/offline-final-e2e` (base `feat/offline-integration` at
 - `radio_history` rows with `end_reason='skip'` and no `ended_at` were open plays: the column defaulted to `'skip'`. v82 inserts NULL and clears open rows. A row stays open until the next play/next/handback closes it, as before.
 - Prepared organizer sessions that 404 are pruned.
 - Not run: Maestro (no emulator was attached, only the phone).
+- Re-verified on the Pixel (2026-12-07): reopen after Back shows Home with playback running; rows show lengths and no UUIDs; local mode shows a real length and seeking works (0 stream requests); a media-key pause in server mode shows Play and POSTs `/player/pause`.
+- Found then: tapping a Home queue row sent `{type: 'track'}` with no ids, which the server resolves to an empty queue (400 "No tracks in queue"). Same code on `main`. Queue rows now send a `feed` context with the ids from the tapped row onward, like search results.
