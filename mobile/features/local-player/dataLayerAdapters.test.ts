@@ -20,11 +20,13 @@ describe('connectivityPort', () => {
     expect(seen).toEqual([true, false]);
   });
 
-  it('remote control is ready only with the WebSocket connected and not forced offline', () => {
+  it('remote control is ready only with the WebSocket connected, a validated server and not forced offline', () => {
     const store = fakeStore();
     const port = connectivityPort(store);
     expect(port.isRemoteControlReady()).toBe(false);
     store.setState({ wsStatus: 'connected' });
+    expect(port.isRemoteControlReady()).toBe(false);
+    store.setState({ serverId: 'srv-1' });
     expect(port.isRemoteControlReady()).toBe(true);
     store.setState({ manualOffline: true });
     expect(port.isRemoteControlReady()).toBe(false);

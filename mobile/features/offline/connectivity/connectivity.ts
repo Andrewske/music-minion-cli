@@ -80,7 +80,13 @@ export const applyProbe = (s: ConnectivityState, result: ProbeResult, now: numbe
 
 export const isApiReachable = (s: ConnectivityState): boolean => s.probeReachable && !s.manualOffline;
 
-export const isRemoteControlReady = (s: ConnectivityState): boolean => !s.manualOffline && s.wsStatus === 'connected';
+/**
+ * The server can take playback back ("Resume on server"): sync WebSocket up and
+ * the last probe validated a server_id. A pi without the offline build reports
+ * none, and its /player/play can't answer a handback the phone accepts.
+ */
+export const isRemoteControlReady = (s: ConnectivityState): boolean =>
+  !s.manualOffline && s.wsStatus === 'connected' && s.serverId !== null;
 
 
 /** Delay before the next probe; null = don't probe (manual Offline mode). */

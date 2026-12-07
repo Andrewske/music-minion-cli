@@ -79,6 +79,11 @@ describe('manual offline + remote control', () => {
     expect(isRemoteControlReady({ ...online, wsStatus: 'connecting' })).toBe(false);
   });
 
+  it('an old server without a server_id never takes playback back', () => {
+    const old = { ...online, wsStatus: 'connected' as const, serverId: null };
+    expect(isRemoteControlReady(old)).toBe(false);
+  });
+
 });
 
 describe('nextProbeDelayMs', () => {
