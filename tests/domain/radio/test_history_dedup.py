@@ -7,6 +7,7 @@ import pytest
 
 from music_minion.domain.radio.history import (
     DEFAULT_DEDUP_WINDOW_MINUTES,
+    should_reuse_play,
     should_skip_duplicate_play,
     start_play,
 )
@@ -118,7 +119,7 @@ def test_start_play_inserts_when_no_prior_play(mock_get_conn: MagicMock) -> None
 
 @patch("music_minion.domain.radio.history.get_db_connection")
 def test_start_play_skips_insert_within_window(mock_get_conn: MagicMock) -> None:
-    last_row = {"id": 7, "started_at": BASE.isoformat()}
+    last_row = {"id": 7, "started_at": BASE.isoformat(), "is_open": 1}
     cm, conn = _make_conn(last_row=last_row)
     mock_get_conn.return_value = cm
 
@@ -132,7 +133,7 @@ def test_start_play_skips_insert_within_window(mock_get_conn: MagicMock) -> None
 
 @patch("music_minion.domain.radio.history.get_db_connection")
 def test_start_play_inserts_after_window_expires(mock_get_conn: MagicMock) -> None:
-    last_row = {"id": 7, "started_at": BASE.isoformat()}
+    last_row = {"id": 7, "started_at": BASE.isoformat(), "is_open": 1}
     cm, conn = _make_conn(last_row=last_row)
     mock_get_conn.return_value = cm
 
@@ -147,7 +148,7 @@ def test_start_play_inserts_after_window_expires(mock_get_conn: MagicMock) -> No
 @patch("music_minion.domain.radio.history.get_db_connection")
 def test_start_play_does_not_modify_existing_rows(mock_get_conn: MagicMock) -> None:
     """Forward-only: a skipped duplicate issues no UPDATE/INSERT, only the SELECT."""
-    last_row = {"id": 7, "started_at": BASE.isoformat()}
+    last_row = {"id": 7, "started_at": BASE.isoformat(), "is_open": 1}
     cm, conn = _make_conn(last_row=last_row)
     mock_get_conn.return_value = cm
 
@@ -156,3 +157,49 @@ def test_start_play_does_not_modify_existing_rows(mock_get_conn: MagicMock) -> N
     executed_sql = " ".join(call.args[0] for call in conn.execute.call_args_list)
     assert "UPDATE" not in executed_sql.upper()
     assert "INSERT" not in executed_sql.upper()
+
+
+@patch("music_minion.domain.radio.history.get_db_connection")
+def test_start_play_replay_after_ended_play_inserts(mock_get_conn: MagicMock) -> None:
+    """A replay inside the window gets its own row once the earlier play ended."""
+    last_row = {"id": 7, "started_at": BASE.isoformat(), "is_open": 0}
+    cm, conn = _make_conn(last_row=last_row)
+    mock_get_conn.return_value = cm
+
+    result = start_play(track_id=42, now=BASE + timedelta(minutes=5))
+
+    assert result == 999
+    assert "INSERT INTO radio_history" in conn.execute.call_args_list[1].args[0]
+
+
+@patch("music_minion.domain.radio.history.get_db_connection")
+def test_start_play_merge_closed_reuses_ended_play(mock_get_conn: MagicMock) -> None:
+    """Comparison A/B switching keeps merging into the earlier row."""
+    last_row = {"id": 7, "started_at": BASE.isoformat(), "is_open": 0}
+    cm, conn = _make_conn(last_row=last_row)
+    mock_get_conn.return_value = cm
+
+    result = start_play(track_id=42, now=BASE + timedelta(minutes=5), merge_closed=True)
+
+    assert result == 7
+    assert conn.execute.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("is_open", "merge_closed", "minutes", "expected"),
+    [
+        (True, False, 5, True),
+        (False, False, 5, False),
+        (False, True, 5, True),
+        (True, False, 20, False),
+        (False, True, 20, False),
+    ],
+)
+def test_should_reuse_play(is_open: bool, merge_closed: bool, minutes: int, expected: bool) -> None:
+    last = (7, BASE, is_open)
+    now = BASE + timedelta(minutes=minutes)
+    assert should_reuse_play(last, now, 15, merge_closed) is expected
+
+
+def test_should_reuse_play_without_prior_play() -> None:
+    assert should_reuse_play(None, BASE, 15, merge_closed=True) is False

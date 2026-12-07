@@ -57,15 +57,15 @@ def should_skip_duplicate_play(
     return timedelta(0) <= elapsed < timedelta(minutes=window_minutes)
 
 
-def _get_last_play(conn, track_id: int) -> Optional[tuple[int, datetime]]:
-    """(history_id, started_at) of the track's most recent LIVE play, or None.
+def _get_last_play(conn, track_id: int) -> tuple[int, datetime, bool] | None:
+    """(history_id, started_at, is_open) of the track's most recent LIVE play, or None.
 
     Imported plays (recorded on the phone) are skipped: reusing one as a live
     history id would let end_play() overwrite its real end time and duration.
     """
     cursor = conn.execute(
         """
-        SELECT id, started_at
+        SELECT id, started_at, ended_at IS NULL AS is_open
         FROM radio_history
         WHERE track_id = ? AND imported = 0
         ORDER BY started_at DESC, id DESC
@@ -76,7 +76,28 @@ def _get_last_play(conn, track_id: int) -> Optional[tuple[int, datetime]]:
     row = cursor.fetchone()
     if row is None:
         return None
-    return row["id"], _parse_timestamp(row["started_at"])
+    return row["id"], _parse_timestamp(row["started_at"]), bool(row["is_open"])
+
+
+def should_reuse_play(
+    last_play: tuple[int, datetime, bool] | None,
+    now: datetime,
+    window_minutes: int,
+    merge_closed: bool,
+) -> bool:
+    """Whether start_play reuses the track's last live row instead of inserting.
+
+    Only inside the dedup window, and only while that row is still open, unless
+    `merge_closed` (comparison A/B switching, where every switch closes the
+    row). A replay after the earlier play ended is a new listen: reusing its
+    row let end_play() overwrite the first listen's end time and duration.
+    """
+    if last_play is None:
+        return False
+    _, started_at, is_open = last_play
+    if not (is_open or merge_closed):
+        return False
+    return should_skip_duplicate_play(started_at, now, window_minutes)
 
 
 def start_play(
@@ -84,12 +105,15 @@ def start_play(
     source_type: str = "local",
     window_minutes: int = DEFAULT_DEDUP_WINDOW_MINUTES,
     now: Optional[datetime] = None,
+    merge_closed: bool = False,
 ) -> int:
     """Insert a new history entry when a track starts playing. Returns history_id.
 
-    Deduplicates at write time: if the same track was played within
-    `window_minutes`, no new row is inserted and the existing history_id is
-    returned. Dedup is forward-only — existing history rows are never modified.
+    Deduplicates at write time: if the same track's last live row is still
+    open and started within `window_minutes`, no new row is inserted and that
+    history_id is returned. A replay after that row ended gets a new row,
+    unless `merge_closed` (comparison A/B switching). Existing rows are never
+    modified here.
 
     Args:
         track_id: Track being played.
@@ -97,18 +121,19 @@ def start_play(
         window_minutes: Dedup window. Non-positive disables dedup.
         now: Override for the current time (testing). Defaults to naive UTC now,
             matching the naive UTC text SQLite stores in started_at.
+        merge_closed: Also reuse a row that already ended (comparison mode).
     """
     now = now or _utc_now()
     with get_db_connection() as conn:
         last_play = _get_last_play(conn, track_id)
-        if last_play is not None:
-            last_id, last_started_at = last_play
-            if should_skip_duplicate_play(last_started_at, now, window_minutes):
-                logger.debug(
-                    f"Skipping duplicate play of track {track_id} "
-                    f"within {window_minutes}min window (reusing history {last_id})"
-                )
-                return last_id
+        if last_play is not None and should_reuse_play(
+            last_play, now, window_minutes, merge_closed
+        ):
+            logger.debug(
+                f"Skipping duplicate play of track {track_id} "
+                f"within {window_minutes}min window (reusing history {last_play[0]})"
+            )
+            return last_play[0]
 
         # end_reason NULL: the column defaults to 'skip' (v38), which made an
         # open play read as a skipped one until end_play() closed it.

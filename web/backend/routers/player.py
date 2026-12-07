@@ -201,6 +201,11 @@ def _handback_close(request: PlayRequest) -> tuple[datetime | None, int | None]:
     return request.previous_play_ended_at_utc, request.previous_play_position_ms
 
 
+def _is_comparison(context: PlayContext | None) -> bool:
+    """Comparison A/B switching merges replays into one history row."""
+    return context is not None and context.type == "comparison"
+
+
 def _close_open_play(
     reason: str,
     ended_at: datetime | None = None,
@@ -276,6 +281,7 @@ def advance_queue(s: PlaybackState, conn=None) -> PlaybackState:
     history_id = start_play(
         track_id=s.queue[new_index]["id"],
         source_type=s.queue[new_index].get("source", "local"),
+        merge_closed=_is_comparison(s.current_context),
     )
 
     return s.model_copy(
@@ -629,6 +635,7 @@ async def play(request: PlayRequest, db=Depends(get_db)):
         history_id = start_play(
             track_id=queue_tracks[queue_index]["id"],
             source_type=queue_tracks[queue_index].get("source", "local"),
+            merge_closed=_is_comparison(request.context),
         )
 
         # 6. Update global state
@@ -968,6 +975,7 @@ async def prev_track():
                 history_id = start_play(
                     track_id=state.queue[new_index]["id"],
                     source_type=state.queue[new_index].get("source", "local"),
+                    merge_closed=_is_comparison(state.current_context),
                 )
 
                 await update_state(
