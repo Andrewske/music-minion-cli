@@ -173,33 +173,34 @@ def test_start_play_replay_after_ended_play_inserts(mock_get_conn: MagicMock) ->
 
 
 @patch("music_minion.domain.radio.history.get_db_connection")
-def test_start_play_merge_closed_reuses_ended_play(mock_get_conn: MagicMock) -> None:
-    """Comparison A/B switching keeps merging into the earlier row."""
+def test_start_play_reuse_id_reuses_ended_play(mock_get_conn: MagicMock) -> None:
+    """Comparison A/B switching keeps merging into the row it wrote."""
     last_row = {"id": 7, "started_at": BASE.isoformat(), "is_open": 0}
     cm, conn = _make_conn(last_row=last_row)
     mock_get_conn.return_value = cm
 
-    result = start_play(track_id=42, now=BASE + timedelta(minutes=5), merge_closed=True)
+    result = start_play(track_id=42, now=BASE + timedelta(minutes=5), reuse_id=7)
 
     assert result == 7
     assert conn.execute.call_count == 1
 
 
 @pytest.mark.parametrize(
-    ("is_open", "merge_closed", "minutes", "expected"),
+    ("is_open", "reuse_id", "minutes", "expected"),
     [
-        (True, False, 5, True),
-        (False, False, 5, False),
-        (False, True, 5, True),
-        (True, False, 20, False),
-        (False, True, 20, False),
+        (True, None, 5, True),
+        (False, None, 5, False),
+        (False, 7, 5, True),
+        (False, 8, 5, False),
+        (True, None, 20, False),
+        (False, 7, 20, False),
     ],
 )
-def test_should_reuse_play(is_open: bool, merge_closed: bool, minutes: int, expected: bool) -> None:
+def test_should_reuse_play(is_open: bool, reuse_id: int | None, minutes: int, expected: bool) -> None:
     last = (7, BASE, is_open)
     now = BASE + timedelta(minutes=minutes)
-    assert should_reuse_play(last, now, 15, merge_closed) is expected
+    assert should_reuse_play(last, now, 15, reuse_id) is expected
 
 
 def test_should_reuse_play_without_prior_play() -> None:
-    assert should_reuse_play(None, BASE, 15, merge_closed=True) is False
+    assert should_reuse_play(None, BASE, 15, reuse_id=7) is False

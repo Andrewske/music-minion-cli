@@ -83,19 +83,20 @@ def should_reuse_play(
     last_play: tuple[int, datetime, bool] | None,
     now: datetime,
     window_minutes: int,
-    merge_closed: bool,
+    reuse_id: int | None = None,
 ) -> bool:
     """Whether start_play reuses the track's last live row instead of inserting.
 
-    Only inside the dedup window, and only while that row is still open, unless
-    `merge_closed` (comparison A/B switching, where every switch closes the
-    row). A replay after the earlier play ended is a new listen: reusing its
-    row let end_play() overwrite the first listen's end time and duration.
+    Only inside the dedup window, and only while that row is still open or it
+    is `reuse_id` (the row this comparison already wrote for the track: A/B
+    switching closes the row on every switch). A replay after an earlier
+    listen ended is a new listen: reusing its row let end_play() overwrite the
+    first listen's end time and duration.
     """
     if last_play is None:
         return False
-    _, started_at, is_open = last_play
-    if not (is_open or merge_closed):
+    last_id, started_at, is_open = last_play
+    if not (is_open or last_id == reuse_id):
         return False
     return should_skip_duplicate_play(started_at, now, window_minutes)
 
@@ -105,15 +106,15 @@ def start_play(
     source_type: str = "local",
     window_minutes: int = DEFAULT_DEDUP_WINDOW_MINUTES,
     now: Optional[datetime] = None,
-    merge_closed: bool = False,
+    reuse_id: int | None = None,
 ) -> int:
     """Insert a new history entry when a track starts playing. Returns history_id.
 
     Deduplicates at write time: if the same track's last live row is still
     open and started within `window_minutes`, no new row is inserted and that
     history_id is returned. A replay after that row ended gets a new row,
-    unless `merge_closed` (comparison A/B switching). Existing rows are never
-    modified here.
+    unless it is `reuse_id` (comparison A/B switching). Existing rows are
+    never modified here.
 
     Args:
         track_id: Track being played.
@@ -121,13 +122,14 @@ def start_play(
         window_minutes: Dedup window. Non-positive disables dedup.
         now: Override for the current time (testing). Defaults to naive UTC now,
             matching the naive UTC text SQLite stores in started_at.
-        merge_closed: Also reuse a row that already ended (comparison mode).
+        reuse_id: A row to reuse even though it ended: the one this comparison
+            session wrote for the track.
     """
     now = now or _utc_now()
     with get_db_connection() as conn:
         last_play = _get_last_play(conn, track_id)
         if last_play is not None and should_reuse_play(
-            last_play, now, window_minutes, merge_closed
+            last_play, now, window_minutes, reuse_id
         ):
             logger.debug(
                 f"Skipping duplicate play of track {track_id} "

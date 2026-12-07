@@ -2,6 +2,7 @@
 
 import time
 from asyncio import Lock
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -202,9 +203,39 @@ def _handback_close(request: PlayRequest) -> tuple[datetime | None, int | None]:
     return request.previous_play_ended_at_utc, request.previous_play_position_ms
 
 
-def _is_comparison(context: PlayContext | None) -> bool:
-    """Comparison A/B switching merges replays into one history row."""
-    return context is not None and context.type == "comparison"
+# Comparison A/B switching merges into the rows THIS comparison wrote
+# (pair -> {track_id: history_id}). Any other context or pair starts over, so
+# a preview never reuses (and end_play never overwrites) a regular listen.
+@dataclass
+class _ComparisonRows:
+    pair: tuple[int, ...] | None = None
+    rows: dict[int, int] = field(default_factory=dict)
+
+
+_comparison = _ComparisonRows()
+
+
+def _comparison_pair(context: PlayContext | None) -> tuple[int, ...] | None:
+    if context is None or context.type != "comparison" or not context.track_ids:
+        return None
+    return tuple(sorted(context.track_ids))
+
+
+def _start_live_play(track: dict, context: PlayContext | None) -> int:
+    """start_play for `track`; a comparison reuses its own earlier row of it."""
+    from music_minion.domain.radio.history import start_play
+
+    pair = _comparison_pair(context)
+    if pair != _comparison.pair:
+        _comparison.pair, _comparison.rows = pair, {}
+    history_id = start_play(
+        track_id=track["id"],
+        source_type=track.get("source", "local"),
+        reuse_id=_comparison.rows.get(track["id"]),
+    )
+    if pair is not None:
+        _comparison.rows[track["id"]] = history_id
+    return history_id
 
 
 def _close_open_play(
@@ -272,13 +303,7 @@ def advance_queue(s: PlaybackState, conn=None) -> PlaybackState:
             }
         )
 
-    from music_minion.domain.radio.history import start_play
-
-    history_id = start_play(
-        track_id=s.queue[new_index]["id"],
-        source_type=s.queue[new_index].get("source", "local"),
-        merge_closed=_is_comparison(s.current_context),
-    )
+    history_id = _start_live_play(s.queue[new_index], s.current_context)
 
     return s.model_copy(
         update={
@@ -705,14 +730,12 @@ async def insert_into_queue(request: QueueInsertRequest, db=Depends(get_db)) -> 
 
 def _jump_updates(state: PlaybackState, index: int) -> dict:
     """State changes for a jump; closes the current history row, opens a new one."""
-    from music_minion.domain.radio.history import end_play, start_play
+    from music_minion.domain.radio.history import end_play
 
     if state.current_history_id:
         end_play(state.current_history_id, _calculate_final_duration(), reason="skip")
     target = state.queue[index]
-    history_id = start_play(
-        track_id=target["id"], source_type=target.get("source", "local")
-    )
+    history_id = _start_live_play(target, state.current_context)
     return {
         "queue_index": index,
         "current_track": target,
@@ -819,13 +842,7 @@ async def play(request: PlayRequest, db=Depends(get_db)):
             _dirty_organizer_sessions.discard(request.context.session_id)
 
         # 5. Start new history entry
-        from music_minion.domain.radio.history import start_play
-
-        history_id = start_play(
-            track_id=queue_tracks[queue_index]["id"],
-            source_type=queue_tracks[queue_index].get("source", "local"),
-            merge_closed=_is_comparison(request.context),
-        )
+        history_id = _start_live_play(queue_tracks[queue_index], request.context)
 
         # 6. Update global state
         # Sorted mode: the initial window materializes the first
@@ -986,8 +1003,6 @@ async def _restart_organizer_loop(db) -> None:
     Caller must hold _player_lock (asyncio.Lock is not reentrant — do NOT
     acquire it here).
     """
-    from music_minion.domain.radio.history import start_play
-
     from ..queries.tracks import batch_fetch_tracks_with_metadata
 
     state = get_state()
@@ -1002,10 +1017,7 @@ async def _restart_organizer_loop(db) -> None:
         return
 
     new_tracks = batch_fetch_tracks_with_metadata(new_queue_ids, db)
-    history_id = start_play(
-        track_id=new_tracks[0]["id"],
-        source_type=new_tracks[0].get("source", "local"),
-    )
+    history_id = _start_live_play(new_tracks[0], state.current_context)
     await update_state(
         {
             "queue": tuple(new_tracks),
@@ -1159,12 +1171,8 @@ async def prev_track():
                 _close_open_play("prev")
 
                 # Start new history entry
-                from music_minion.domain.radio.history import start_play
-
-                history_id = start_play(
-                    track_id=state.queue[new_index]["id"],
-                    source_type=state.queue[new_index].get("source", "local"),
-                    merge_closed=_is_comparison(state.current_context),
+                history_id = _start_live_play(
+                    state.queue[new_index], state.current_context
                 )
 
                 await update_state(
