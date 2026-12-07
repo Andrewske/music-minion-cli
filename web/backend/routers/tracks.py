@@ -31,6 +31,8 @@ AUDIO_MIME_TYPES: dict[str, str] = {
     ".opus": "audio/opus",
     ".mp3": "audio/mpeg",
     ".m4a": "audio/mp4",
+    ".aiff": "audio/aiff",
+    ".aif": "audio/aiff",
 }
 
 
@@ -357,7 +359,8 @@ async def get_track_artwork(track_id: int, db=Depends(get_db)) -> Response:
             if audio is not None:
                 suffix = Path(local_path).suffix.lower()
 
-                if suffix == ".mp3" and audio.tags:
+                # AIFF carries an ID3 chunk, same frames as MP3
+                if suffix in (".mp3", ".aiff", ".aif") and audio.tags:
                     apic_list = audio.tags.getall("APIC")
                     if apic_list:
                         img_bytes = apic_list[0].data
