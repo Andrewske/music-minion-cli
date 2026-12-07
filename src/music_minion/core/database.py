@@ -19,7 +19,7 @@ from ..domain.library.models import Track
 
 
 # Database schema version for migrations
-SCHEMA_VERSION = 82  # open radio_history rows carry no end_reason (column DEFAULT was 'skip')
+SCHEMA_VERSION = 83  # open radio_history rows carry no end_reason (column DEFAULT was 'skip')
 
 
 # Initial top 50 curated emojis for music reactions
@@ -877,7 +877,7 @@ def _migrate_v78_bucket_rank_applications(conn) -> None:
     """)
 
 
-def _migrate_v79_offline_command_receipts(conn) -> None:
+def _migrate_v80_offline_command_receipts(conn) -> None:
     """One row per offline outbox command, keyed by the client's command id.
 
     The receipt is inserted in the same transaction as the command's DB writes,
@@ -900,7 +900,7 @@ def _migrate_v79_offline_command_receipts(conn) -> None:
     """)
 
 
-def _migrate_v80_radio_history_imported(conn) -> None:
+def _migrate_v81_radio_history_imported(conn) -> None:
     """Flag plays imported from the phone so live dedup never reuses them.
 
     start_play() reuses a recent row of the same track as the live history id
@@ -915,7 +915,7 @@ def _migrate_v80_radio_history_imported(conn) -> None:
         )
 
 
-def _migrate_v81_radio_history_client_play_id(conn) -> None:
+def _migrate_v82_radio_history_client_play_id(conn) -> None:
     """Phone play id on imported rows; unique, so a play imports at most once.
 
     Receipts expire after 90 days; this makes `play.record` idempotent forever,
@@ -932,7 +932,7 @@ def _migrate_v81_radio_history_client_play_id(conn) -> None:
     )
 
 
-def _migrate_v82_open_history_end_reason(conn) -> None:
+def _migrate_v83_open_history_end_reason(conn) -> None:
     """Open live plays (no ended_at) carry no end reason.
 
     end_reason was added with DEFAULT 'skip', so a play still running (or
@@ -3975,36 +3975,53 @@ def migrate_database(conn, current_version: int) -> None:
         logger.info("  ✓ Migration to v78 complete: bucket_rank_applications")
 
     if current_version < 79:
-        logger.info("Running migration to v79: offline command receipts...")
-        conn.execute("SAVEPOINT migrate_v79")
-        _migrate_v79_offline_command_receipts(conn)
-        conn.execute("RELEASE SAVEPOINT migrate_v79")
+        # The 'like' job row becomes the track's desired SC like state:
+        # want_liked (1 like / 0 unlike) + a generation bumped on every
+        # request, so a stale in-flight job never overwrites a newer one.
+        # requested_by ('keep' | 'player') owns the latest request (un-keep
+        # cancels only Keep's); unliked_at is the confirmed-unlike tombstone
+        # the likes reconcile checks before re-adding from a stale snapshot.
+        for column_ddl in (
+            "want_liked INTEGER NOT NULL DEFAULT 1",
+            "generation INTEGER NOT NULL DEFAULT 0",
+            "requested_by TEXT NOT NULL DEFAULT 'keep'",
+            "unliked_at TEXT",
+        ):
+            _add_column_if_missing(conn, "sc_feed_action_jobs", column_ddl)
         conn.commit()
-        logger.info("  ✓ Migration to v79 complete: offline_command_receipts")
+        logger.info("  ✓ Migration to v79 complete: sc like job desired state")
 
     if current_version < 80:
-        logger.info("Running migration to v80: radio_history.imported...")
+        logger.info("Running migration to v80: offline command receipts...")
         conn.execute("SAVEPOINT migrate_v80")
-        _migrate_v80_radio_history_imported(conn)
+        _migrate_v80_offline_command_receipts(conn)
         conn.execute("RELEASE SAVEPOINT migrate_v80")
         conn.commit()
-        logger.info("  ✓ Migration to v80 complete: radio_history.imported")
+        logger.info("  ✓ Migration to v80 complete: offline_command_receipts")
 
     if current_version < 81:
-        logger.info("Running migration to v81: radio_history.client_play_id...")
+        logger.info("Running migration to v81: radio_history.imported...")
         conn.execute("SAVEPOINT migrate_v81")
-        _migrate_v81_radio_history_client_play_id(conn)
+        _migrate_v81_radio_history_imported(conn)
         conn.execute("RELEASE SAVEPOINT migrate_v81")
         conn.commit()
-        logger.info("  ✓ Migration to v81 complete: radio_history.client_play_id")
+        logger.info("  ✓ Migration to v81 complete: radio_history.imported")
 
     if current_version < 82:
-        logger.info("Running migration to v82: open radio_history end_reason...")
+        logger.info("Running migration to v82: radio_history.client_play_id...")
         conn.execute("SAVEPOINT migrate_v82")
-        _migrate_v82_open_history_end_reason(conn)
+        _migrate_v82_radio_history_client_play_id(conn)
         conn.execute("RELEASE SAVEPOINT migrate_v82")
         conn.commit()
-        logger.info("  ✓ Migration to v82 complete: open plays have no end_reason")
+        logger.info("  ✓ Migration to v82 complete: radio_history.client_play_id")
+
+    if current_version < 83:
+        logger.info("Running migration to v83: open radio_history end_reason...")
+        conn.execute("SAVEPOINT migrate_v83")
+        _migrate_v83_open_history_end_reason(conn)
+        conn.execute("RELEASE SAVEPOINT migrate_v83")
+        conn.commit()
+        logger.info("  ✓ Migration to v83 complete: open plays have no end_reason")
 
 
 def ensure_schema_not_newer(conn: sqlite3.Connection, db_path: Path) -> None:
@@ -4329,24 +4346,36 @@ def upsert_sc_likes(
         raise ValueError(
             f"Invalid sc_likes source {source!r}; valid: {SC_LIKE_SOURCES}"
         )
+    with get_db_connection() as conn:
+        inserted = write_sc_likes(conn, soundcloud_ids, source, liked_now, seen_now)
+        conn.commit()
+    return inserted
+
+
+def write_sc_likes(
+    conn: sqlite3.Connection,
+    soundcloud_ids: Iterable[str],
+    source: str,
+    liked_now: bool = False,
+    seen_now: bool = False,
+) -> int:
+    """upsert_sc_likes inside the caller's transaction (no commit)."""
     ids = sorted({str(sc_id) for sc_id in soundcloud_ids if sc_id})
     if not ids:
         return 0
-    with get_db_connection() as conn:
-        stamp = liked_now or (seen_now and _sc_likes_baseline_loaded(conn))
-        before = conn.total_changes
-        conn.executemany(
-            """INSERT INTO sc_likes (soundcloud_id, liked_at, source)
-            VALUES (?, CASE WHEN ? THEN CURRENT_TIMESTAMP END, ?)
-            ON CONFLICT(soundcloud_id) DO NOTHING""",
-            [(sc_id, int(stamp), source) for sc_id in ids],
-        )
-        inserted = conn.total_changes - before
-        conn.executemany(
-            "UPDATE sc_likes SET synced_at = CURRENT_TIMESTAMP WHERE soundcloud_id = ?",
-            [(sc_id,) for sc_id in ids],
-        )
-        conn.commit()
+    stamp = liked_now or (seen_now and _sc_likes_baseline_loaded(conn))
+    before = conn.total_changes
+    conn.executemany(
+        """INSERT INTO sc_likes (soundcloud_id, liked_at, source)
+        VALUES (?, CASE WHEN ? THEN CURRENT_TIMESTAMP END, ?)
+        ON CONFLICT(soundcloud_id) DO NOTHING""",
+        [(sc_id, int(stamp), source) for sc_id in ids],
+    )
+    inserted = conn.total_changes - before
+    conn.executemany(
+        "UPDATE sc_likes SET synced_at = CURRENT_TIMESTAMP WHERE soundcloud_id = ?",
+        [(sc_id,) for sc_id in ids],
+    )
     return inserted
 
 
@@ -4362,10 +4391,13 @@ def _sc_likes_baseline_loaded(conn: sqlite3.Connection) -> bool:
 def delete_sc_like(soundcloud_id: str) -> None:
     """Forget one SoundCloud like (only after SC confirmed the unlike)."""
     with get_db_connection() as conn:
-        conn.execute(
-            "DELETE FROM sc_likes WHERE soundcloud_id = ?", (str(soundcloud_id),)
-        )
+        remove_sc_like(conn, soundcloud_id)
         conn.commit()
+
+
+def remove_sc_like(conn: sqlite3.Connection, soundcloud_id: str) -> None:
+    """delete_sc_like inside the caller's transaction (no commit)."""
+    conn.execute("DELETE FROM sc_likes WHERE soundcloud_id = ?", (str(soundcloud_id),))
 
 
 def sqlite_utc_now() -> str:
@@ -4403,9 +4435,13 @@ def apply_sc_likes_reconcile(
     """Add/remove SC likes and their legacy ratings markers in one transaction.
 
     Added likes are new since the last sync, so they get liked_at = now
-    once a complete list has been loaded (as in upsert_sc_likes). Removal re-checks synced_at under the write lock: a like written at or
-    after `fetch_started_at` (an in-app like that landed mid-reconcile)
-    survives even if the planner listed it. Returns (added, removed).
+    once a complete list has been loaded (as in upsert_sc_likes). Removal
+    re-checks synced_at under the write lock: a like written at or after
+    `fetch_started_at` (an in-app like that landed mid-reconcile) survives
+    even if the planner listed it. Additions get the mirror check:
+    a like MM unliked at or after the fetch started (the tombstone on its
+    like job) stays unliked; a re-like on SoundCloud after the unlike is
+    picked up by the next fetch. Returns (added, removed).
     """
     add_ids = sorted({str(i) for i in to_add if i})
     remove_ids = {str(i) for i in to_remove if i}
@@ -4422,6 +4458,7 @@ def apply_sc_likes_reconcile(
             }
             removable = sorted(remove_ids & stale)
             stamp = int(_sc_likes_baseline_loaded(conn))
+            add_ids = _drop_unliked_since(conn, add_ids, fetch_started_at)
             before = conn.total_changes
             conn.executemany(
                 """INSERT INTO sc_likes (soundcloud_id, liked_at, source)
@@ -4444,6 +4481,25 @@ def apply_sc_likes_reconcile(
             conn.rollback()
             raise
     return added, len(removable)
+
+
+def _drop_unliked_since(
+    conn: sqlite3.Connection, ids: list[str], since: str
+) -> list[str]:
+    """ids minus those MM unliked (and SC confirmed) at or after `since`."""
+    if not ids:
+        return ids
+    placeholders = ",".join("?" * len(ids))
+    unliked = {
+        row[0]
+        for row in conn.execute(
+            f"""SELECT soundcloud_id FROM sc_feed_action_jobs
+            WHERE action_type = 'like' AND want_liked = 0 AND unliked_at >= ?
+              AND soundcloud_id IN ({placeholders})""",
+            (since, *ids),
+        )
+    }
+    return [sc_id for sc_id in ids if sc_id not in unliked]
 
 
 def write_sc_like_order(ordered_ids: Sequence[str]) -> int:

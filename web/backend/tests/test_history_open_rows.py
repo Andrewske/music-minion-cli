@@ -9,7 +9,7 @@ track at first connect and the track the server started on a handback.
 import sqlite3
 
 from music_minion.core.database import (
-    _migrate_v82_open_history_end_reason,
+    _migrate_v83_open_history_end_reason,
     get_db_connection,
 )
 from music_minion.domain.radio.history import end_play, start_play
@@ -69,7 +69,7 @@ def test_migration_clears_reason_on_open_live_rows_only() -> None:
             ).fetchone()[0]
             == "skip"
         )
-        _migrate_v82_open_history_end_reason(conn)
+        _migrate_v83_open_history_end_reason(conn)
         conn.commit()
     assert _row(open_id)["end_reason"] is None
     assert _row(closed_id)["end_reason"] == "skip"

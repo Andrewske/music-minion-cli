@@ -19,18 +19,18 @@ export {
   createPlaylist, getPlaylistStats, getPlaylistTracks, getSmartFilters,
   updateSmartFilters, pinPlaylist, unpinPlaylist, reorderPinnedPlaylist,
   deletePlaylist, skipSmartPlaylistTrack, unskipSmartPlaylistTrack,
-  getSmartPlaylistSkippedTracks, getSmartPlaylistTracks, getPlaylistsByLibrary,
-  getTrackPlaylists, addTrackToPlaylist, removeTrackFromPlaylist,
+  getSmartPlaylistSkippedTracks, getSmartPlaylistTracks, getPlaylistsByLibrary, getAllPlaylists,
+  getTrackPlaylists, addTrackToPlaylist, removeTrackFromPlaylist, rankAndExportPlaylist,
 } from './api/playlists';
-export type { TrackPlaylistRef } from './api/playlists';
+export type { TrackPlaylistRef, RankAndExportResult } from './api/playlists';
 export {
   getStreamUrl, getWaveformData, checkStreamAvailable,
   refreshWaveform, purgeSoundcloudWaveforms, getFolders, lookupTracks, formatTrackLabel,
   getTrackNotes, saveTrackNotes,
 } from './api/tracks';
 export type { TrackName, TrackNotes } from './api/tracks';
-export { fetchPlayerQueue, rebindOrganizerPlayback } from './api/player';
-export type { QueuePage, RebindOrganizerResponse } from './api/player';
+export { fetchPlayerQueue, rebindOrganizerPlayback, insertIntoQueue, jumpToQueueIndex, setScLike } from './api/player';
+export type { QueuePage, RebindOrganizerResponse, QueueInsertPosition, QueueInsertResponse, ScLikeResponse } from './api/player';
 export { getHistory, getStats, getTopTracks } from './api/history';
 export type { HistoryEntry, TopTrack, Stats, SourceFilter } from './api/history';
 export type { TrackInfo as HistoryTrackInfo } from './api/history';
@@ -116,7 +116,7 @@ export {
 } from './playback/reauthProbe';
 
 // Stores
-export { createPlayerStore, getCurrentPosition } from './stores/createPlayerStore';
+export { createPlayerStore, getCurrentPosition, upcomingStart } from './stores/createPlayerStore';
 export type { PlatformDeps, PlayerStore, PlayerState, PlayerActions, PlayContext, PlayOptions, Device, SyncStatePayload } from './stores/createPlayerStore';
 export { createWebStorageAdapter, createMemoryStorageAdapter } from './stores/storage';
 export { defaultDeviceName, deviceIdSuffix, resolveDeviceName } from './stores/deviceName';

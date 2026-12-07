@@ -1,4 +1,4 @@
-"""Round-3 review fixes: play import idempotent by play id (v81), handback
+"""Round-3 review fixes: play import idempotent by play id (v82), handback
 close scoped to the history row the phone took over, conditional pause, and
 the phone's wall-clock-corrected play times against the validator.
 
@@ -85,14 +85,14 @@ def _history_count(track_id: int) -> int:
         ).fetchone()[0]
 
 
-def test_migration_v81_adds_unique_client_play_id() -> None:
+def test_migration_v82_adds_unique_client_play_id() -> None:
     with get_db_connection() as conn:
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(radio_history)")}
         indexes = {
             r["name"]: r["unique"]
             for r in conn.execute("PRAGMA index_list(radio_history)")
         }
-    assert SCHEMA_VERSION >= 81
+    assert SCHEMA_VERSION >= 82
     assert "client_play_id" in cols
     assert indexes.get("idx_radio_history_client_play_id") == 1
 

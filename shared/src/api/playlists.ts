@@ -160,6 +160,12 @@ export async function getSmartPlaylistTracks(
   return response.json();
 }
 
+/** Every playlist across libraries (local, soundcloud, ...). */
+export async function getAllPlaylists(): Promise<Playlist[]> {
+  const data = await getDefaultApiClient().request<{ playlists: Playlist[] }>('/playlists');
+  return data.playlists;
+}
+
 export async function getPlaylistsByLibrary(library: string): Promise<Playlist[]> {
   const baseUrl = getDefaultApiClient().getBaseUrl();
   const params = new URLSearchParams({ library });
@@ -185,4 +191,15 @@ export async function addTrackToPlaylist(playlistId: number, trackId: number): P
 
 export async function removeTrackFromPlaylist(playlistId: number, trackId: number): Promise<void> {
   await getDefaultApiClient().request(`/playlists/${playlistId}/tracks/${trackId}`, { method: 'DELETE' });
+}
+
+export interface RankAndExportResult {
+  playlist_id: number;
+  crate: { path: string; tracks: number };
+  phone: { path: string; tracks: number; skipped: string[] };
+}
+
+/** Sort a local manual playlist by comparison ELO, then write its Serato crate + PowerAmp M3U8. */
+export async function rankAndExportPlaylist(playlistId: number): Promise<RankAndExportResult> {
+  return getDefaultApiClient().post<RankAndExportResult>(`/playlists/${playlistId}/rank-and-export`);
 }

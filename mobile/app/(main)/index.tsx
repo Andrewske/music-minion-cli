@@ -27,6 +27,8 @@ import { ScreenHeader } from '../../components/ScreenHeader';
 import { AvailableOfflineRow, PreparedPlaylistsList } from '../../components/offline/PreparedPlaylistsList';
 import { selectHomeView } from '../../features/offline/prepared-playlists/preparedPlaylists';
 import { useConnectivityStore } from '../../stores/offlineStores';
+import { usePlaybackOwner } from '../../components/player/usePlayerView';
+import { feedFrom } from '../../features/home/feedFrom';
 
 export default function HomeScreen(): ReactElement {
   const view = useConnectivityStore(selectHomeView);
@@ -55,6 +57,8 @@ function OnlineHome({ onShowPrepared }: { onShowPrepared: () => void }): ReactEl
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const { currentTrack } = usePlayerStore();
+  // Play next / Add to queue edit the server queue.
+  const owner = usePlaybackOwner();
 
   const handleSearch = useCallback((text: string) => {
     setSearchQuery(text);
@@ -95,8 +99,10 @@ function OnlineHome({ onShowPrepared }: { onShowPrepared: () => void }): ReactEl
   // id list ('feed' context). The server resolves neither 'search' nor a
   // 'track' context without ids (empty queue → 400 "No tracks in queue").
   // Offline, playFromContext starts the local player on the same tracks.
-  const handlePlayTrack = useCallback((track: Track, index: number) => {
-    const trackIds = displayTracks.slice(index).map((t) => t.id);
+  // Resolve the row by id, not the index captured when the action sheet
+  // opened: a queue update since then may have moved or dropped the track.
+  const handlePlayTrack = useCallback((track: Track) => {
+    const trackIds = feedFrom(displayTracks, track.id);
     void playFromContext(track, { type: 'feed', track_ids: trackIds, shuffle: false }, displayTracks);
   }, [displayTracks]);
   const actions = useTrackActions(handlePlayTrack);
@@ -163,7 +169,7 @@ function OnlineHome({ onShowPrepared }: { onShowPrepared: () => void }): ReactEl
             testID={index === 0 ? 'track-card' : undefined}
             track={item}
             isPlaying={currentTrack?.id === item.id}
-            onPress={() => handlePlayTrack(item, index)}
+            onPress={() => handlePlayTrack(item)}
             onLongPress={() => actions.open(item, index)}
           />
         )}
@@ -188,6 +194,7 @@ function OnlineHome({ onShowPrepared }: { onShowPrepared: () => void }): ReactEl
       />
       <TrackActionSheet
         track={actions.sheetTrack}
+        canQueue={currentTrack !== null && owner === 'server'}
         busyKey={actions.busyKey}
         onSelect={actions.select}
         onClose={actions.close}

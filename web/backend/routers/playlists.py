@@ -578,6 +578,27 @@ async def reorder_pinned_playlist_endpoint(
     return {"playlist": playlist}
 
 
+# Sync (not async) so file writes run in the threadpool
+@router.post("/playlists/{playlist_id}/rank-and-export")
+def rank_and_export_endpoint(playlist_id: int) -> dict:
+    """Sort a playlist by comparison ELO, then write its Serato crate + phone M3U8."""
+    from music_minion.core.config import load_config
+    from music_minion.domain.playlists.rank_export import rank_and_export
+
+    try:
+        result = rank_and_export(playlist_id, load_config())
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except (ValueError, ImportError, OSError) as e:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Sort + export of playlist {playlist_id} failed: {e}",
+        )
+    finally:
+        clear_playlist_tracks_cache()
+    return result
+
+
 @router.delete("/playlists/{playlist_id}")
 async def delete_playlist_endpoint(playlist_id: int):
     """Delete a playlist and all associated data."""
