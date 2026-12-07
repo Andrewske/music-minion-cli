@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { SEEK_SETTLE_MS, clampToDuration, effectiveDurationSec, playbackPositionSec, progressFraction, readsStoreClock } from './progress';
+import { SEEK_SETTLE_MS, clampToDuration, effectiveDurationSec, playbackPositionSec, progressFraction, readsStoreClock, awaitingNativeLength } from './progress';
 
 const base = { isThisDeviceActive: false, localPositionSec: 0, remotePositionMs: 0, durationSec: 300 };
 
@@ -92,5 +92,23 @@ describe('effectiveDurationSec', () => {
     expect(effectiveDurationSec(undefined, 0)).toBeUndefined();
     expect(effectiveDurationSec(0, Number.NaN)).toBeUndefined();
     expect(effectiveDurationSec(undefined, undefined)).toBeUndefined();
+  });
+});
+
+describe('awaitingNativeLength', () => {
+  it('waits while the audio is here and neither length is known', () => {
+    expect(awaitingNativeLength(true, undefined, 0)).toBe(true);
+  });
+
+  it('stops once RNTP reports a length', () => {
+    expect(awaitingNativeLength(true, undefined, 160)).toBe(false);
+  });
+
+  it('never waits when the track carries its own length', () => {
+    expect(awaitingNativeLength(true, 160, 0)).toBe(false);
+  });
+
+  it('never waits for audio on another device', () => {
+    expect(awaitingNativeLength(false, undefined, 0)).toBe(false);
   });
 });

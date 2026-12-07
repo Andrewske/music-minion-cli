@@ -19,7 +19,7 @@
 import { useEffect, useState } from 'react';
 import TrackPlayer from '@rntp/player';
 import { usePlayerStore, getCurrentPosition } from '../../stores/playerStore';
-import { effectiveDurationSec, playbackPositionSec, readsStoreClock } from '../../features/player/progress';
+import { awaitingNativeLength, effectiveDurationSec, playbackPositionSec, readsStoreClock } from '../../features/player/progress';
 import { useLocalPlayerStore } from '../../stores/localPlayer';
 import { currentTrack } from '../../features/offline/local-queue/localQueue';
 import { usePlayerView } from './usePlayerView';
@@ -68,6 +68,7 @@ export function usePlaybackPosition(): PlaybackClock {
   const lastSeekAt = usePlayerStore((s) => s.lastSeekAt);
   const [position, setPosition] = useState(readPositionSec);
   const [nativeDurationSec, setNativeDurationSec] = useState(readNativeDurationSec);
+  const awaitingLength = awaitingNativeLength(isThisDeviceActive, trackDurationSec, nativeDurationSec);
 
   useEffect(() => {
     // Re-read now on track change, seek, pause/resume or device switch,
@@ -77,10 +78,10 @@ export function usePlaybackPosition(): PlaybackClock {
       setNativeDurationSec(readNativeDurationSec());
     };
     read();
-    if (!isPlaying) return;
+    if (!isPlaying && !awaitingLength) return;
     const timer = setInterval(read, TICK_MS);
     return () => clearInterval(timer);
-  }, [isThisDeviceActive, isPlaying, trackId, lastSeekAt, generation]);
+  }, [isThisDeviceActive, isPlaying, trackId, lastSeekAt, generation, awaitingLength]);
 
   return { positionSec: position, durationSec: effectiveDurationSec(trackDurationSec, nativeDurationSec) };
 }

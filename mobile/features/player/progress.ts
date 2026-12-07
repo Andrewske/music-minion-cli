@@ -59,3 +59,16 @@ export function effectiveDurationSec(trackSec: number | null | undefined, native
   if (nativeSec && nativeSec > 0 && Number.isFinite(nativeSec)) return nativeSec;
   return undefined;
 }
+
+/**
+ * A paused track with no stored length (restored queue, snapshot prepared
+ * before lengths existed) still needs ticks until RNTP finishes preparing it
+ * and reports one, or the slider stays at 0:00. Only when the audio is here.
+ */
+export function awaitingNativeLength(
+  audioHere: boolean,
+  trackSec: number | null | undefined,
+  nativeSec: number | null | undefined,
+): boolean {
+  return audioHere && !(trackSec && trackSec > 0) && !(nativeSec && nativeSec > 0);
+}
