@@ -1,6 +1,8 @@
 /**
  * Home / Track Browser — search tracks, tap to play.
  * FlatList with performance tuning for large libraries.
+ * Offline (API unreachable or manual Offline mode): the prepared playlists
+ * instead, since search and the server queue can't load.
  */
 import { useState, useCallback, useMemo, useRef } from 'react';
 import type { ReactElement } from 'react';
@@ -16,17 +18,47 @@ import { useQuery } from '@tanstack/react-query';
 import { searchTracks } from '@music-minion/shared';
 import type { Track } from '@music-minion/shared';
 import { usePlayerStore } from '../../stores/playerStore';
+import { playFromContext } from '../../stores/localPlayer';
 import { X } from 'lucide-react-native';
 import { TrackCard } from '../../components/tracks/TrackCard';
 import { TrackActionSheet } from '../../components/tracks/TrackActionSheet';
 import { useTrackActions } from '../../hooks/useTrackActions';
 import { ScreenHeader } from '../../components/ScreenHeader';
+import { AvailableOfflineRow, PreparedPlaylistsList } from '../../components/offline/PreparedPlaylistsList';
+import { selectHomeView } from '../../features/offline/prepared-playlists/preparedPlaylists';
+import { useConnectivityStore } from '../../stores/offlineStores';
+import { usePlaybackOwner } from '../../components/player/usePlayerView';
+import { feedFrom } from '../../features/home/feedFrom';
 
 export default function HomeScreen(): ReactElement {
+  const view = useConnectivityStore(selectHomeView);
+  const [showPrepared, setShowPrepared] = useState(false);
+  if (view === 'offline') {
+    return (
+      <View className="flex-1 bg-background">
+        <ScreenHeader title="Home" />
+        <PreparedPlaylistsList />
+      </View>
+    );
+  }
+  if (showPrepared) {
+    return (
+      <View className="flex-1 bg-background">
+        <ScreenHeader title="Available offline" onBack={() => setShowPrepared(false)} />
+        <PreparedPlaylistsList />
+      </View>
+    );
+  }
+  return <OnlineHome onShowPrepared={() => setShowPrepared(true)} />;
+}
+
+function OnlineHome({ onShowPrepared }: { onShowPrepared: () => void }): ReactElement {
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const { currentTrack, play } = usePlayerStore();
+  const { currentTrack } = usePlayerStore();
+  // Play next / Add to queue edit the server queue.
+  const owner = usePlaybackOwner();
 
   const handleSearch = useCallback((text: string) => {
     setSearchQuery(text);
@@ -57,6 +89,7 @@ export default function HomeScreen(): ReactElement {
             title: r.title,
             artist: r.artist ?? undefined,
             album: r.album ?? undefined,
+            library_relpath: r.library_relpath,
           })) ?? [])
         : queue,
     [isSearching, searchResults, queue]
@@ -65,10 +98,13 @@ export default function HomeScreen(): ReactElement {
   // Search results and queue rows both play "this row onward" as an explicit
   // id list ('feed' context). The server resolves neither 'search' nor a
   // 'track' context without ids (empty queue → 400 "No tracks in queue").
-  const handlePlayTrack = useCallback((track: Track, index: number) => {
-    const trackIds = displayTracks.slice(index).map((t) => t.id);
-    play(track, { type: 'feed', track_ids: trackIds, shuffle: false });
-  }, [play, displayTracks]);
+  // Offline, playFromContext starts the local player on the same tracks.
+  // Resolve the row by id, not the index captured when the action sheet
+  // opened: a queue update since then may have moved or dropped the track.
+  const handlePlayTrack = useCallback((track: Track) => {
+    const trackIds = feedFrom(displayTracks, track.id);
+    void playFromContext(track, { type: 'feed', track_ids: trackIds, shuffle: false }, displayTracks);
+  }, [displayTracks]);
   const actions = useTrackActions(handlePlayTrack);
 
   const clearSearch = useCallback(() => {
@@ -107,6 +143,8 @@ export default function HomeScreen(): ReactElement {
         </View>
       </View>
 
+      {!isSearching && <AvailableOfflineRow onPress={onShowPrepared} />}
+
       {/* Section header */}
       <View className="px-4 py-2 flex-row justify-between items-center">
         <Text className="text-text-secondary text-sm">
@@ -131,7 +169,7 @@ export default function HomeScreen(): ReactElement {
             testID={index === 0 ? 'track-card' : undefined}
             track={item}
             isPlaying={currentTrack?.id === item.id}
-            onPress={() => handlePlayTrack(item, index)}
+            onPress={() => handlePlayTrack(item)}
             onLongPress={() => actions.open(item, index)}
           />
         )}
@@ -156,7 +194,7 @@ export default function HomeScreen(): ReactElement {
       />
       <TrackActionSheet
         track={actions.sheetTrack}
-        canQueue={currentTrack !== null}
+        canQueue={currentTrack !== null && owner === 'server'}
         busyKey={actions.busyKey}
         onSelect={actions.select}
         onClose={actions.close}

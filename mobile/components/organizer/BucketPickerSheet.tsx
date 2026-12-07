@@ -12,6 +12,8 @@ interface BucketPickerSheetProps {
   buckets: readonly Bucket[];
   onPick: (bucket: Bucket) => void;
   onClose: () => void;
+  /** Why a bucket can't take the track right now (e.g. linked, offline); null = pickable. */
+  blockedReason?: (bucket: Bucket) => string | null;
 }
 
 export function BucketPickerSheet({
@@ -20,6 +22,7 @@ export function BucketPickerSheet({
   buckets,
   onPick,
   onClose,
+  blockedReason,
 }: BucketPickerSheetProps): React.JSX.Element {
   const insets = useSafeAreaInsets();
 
@@ -34,21 +37,7 @@ export function BucketPickerSheet({
         </Text>
         <ScrollView style={styles.list} contentContainerStyle={styles.listContent}>
           {buckets.map((bucket, index) => (
-            <Pressable
-              key={bucket.id}
-              testID={`bucket-option-${index}`}
-              accessibilityRole="button"
-              accessibilityLabel={`Add to ${bucket.name}`}
-              // Static style + ripple: NativeWind's Pressable wrapper drops function styles.
-              android_ripple={{ color: '#7C4DFF40' }}
-              style={styles.option}
-              onPress={() => onPick(bucket)}
-            >
-              <Text style={styles.optionName} numberOfLines={1}>
-                {bucket.name}
-              </Text>
-              <Text style={styles.optionCount}>{bucket.track_ids.length}</Text>
-            </Pressable>
+            <BucketOption key={bucket.id} bucket={bucket} index={index} reason={blockedReason?.(bucket) ?? null} onPick={onPick} />
           ))}
         </ScrollView>
         <Pressable
@@ -65,7 +54,34 @@ export function BucketPickerSheet({
   );
 }
 
+function BucketOption({ bucket, index, reason, onPick }: { bucket: Bucket; index: number; reason: string | null; onPick: (bucket: Bucket) => void }): React.JSX.Element {
+  return (
+    <Pressable
+      testID={`bucket-option-${index}`}
+      accessibilityRole="button"
+      accessibilityLabel={reason ? `${bucket.name}: ${reason}` : `Add to ${bucket.name}`}
+      accessibilityState={{ disabled: reason !== null }}
+      disabled={reason !== null}
+      // Static style + ripple: NativeWind's Pressable wrapper drops function styles.
+      android_ripple={{ color: '#7C4DFF40' }}
+      style={[styles.option, reason !== null && styles.optionBlocked]}
+      onPress={() => onPick(bucket)}
+    >
+      <View style={styles.optionText}>
+        <Text style={styles.optionName} numberOfLines={1}>
+          {bucket.name}
+        </Text>
+        {reason ? <Text style={styles.optionReason} numberOfLines={1}>{reason}</Text> : null}
+      </View>
+      <Text style={styles.optionCount}>{bucket.track_ids.length}</Text>
+    </Pressable>
+  );
+}
+
 const styles = StyleSheet.create({
+  optionBlocked: { opacity: 0.5 },
+  optionText: { flex: 1 },
+  optionReason: { color: '#9E9E9E', fontSize: 12, marginTop: 2 },
   backdrop: {
     flex: 1,
     backgroundColor: 'rgba(0,0,0,0.55)',

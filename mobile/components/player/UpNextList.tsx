@@ -12,15 +12,23 @@ import { Shuffle } from 'lucide-react-native';
 import { upcomingStart } from '@music-minion/shared';
 import { usePlayerStore } from '../../stores/playerStore';
 import { TrackArtwork } from './TrackArtwork';
+import { OnDeviceDot } from '../tracks/TrackRow';
+import { useIsOnDevice } from '../../stores/localLibraryStore';
 import { queueTrack } from '../../hooks/useTrackActions';
 import { queueInfoLabel, upNextSlice } from '../../features/player/upNext';
+import { usePlaybackOwner, usePlayerView, useTransport } from './usePlayerView';
+import { VIEW } from '../../features/local-player/facade';
 import type { UpNextRow } from '../../features/player/upNext';
 
 /** Memoized (no props): re-renders when the queue, cursor or current track changes. */
 export const UpNextList = memo(function UpNextList(): ReactElement {
-  const queue = usePlayerStore((s) => s.queue);
-  const queueIndex = usePlayerStore((s) => s.queueIndex);
-  const start = usePlayerStore(upcomingStart);
+  const queue = usePlayerView(VIEW.queue);
+  const queueIndex = usePlayerView(VIEW.queueIndex);
+  const serverStart = usePlayerStore(upcomingStart);
+  // Local queues keep the current track at the cursor; the server's can be
+  // displaced (organizer assignment), so it uses upcomingStart.
+  const isLocal = usePlaybackOwner() === 'local';
+  const start = isLocal ? queueIndex + 1 : serverStart;
   const { rows, remaining } = upNextSlice(queue, start);
   return (
     <View testID="now-playing-up-next" style={styles.section}>
@@ -33,11 +41,11 @@ export const UpNextList = memo(function UpNextList(): ReactElement {
 });
 
 function UpNextHeader({ label }: { label: string }): ReactElement {
-  const shuffleEnabled = usePlayerStore((s) => s.shuffleEnabled);
-  const toggleShuffleSmooth = usePlayerStore((s) => s.toggleShuffleSmooth);
+  const shuffleEnabled = usePlayerView(VIEW.shuffle);
+  const { toggleShuffle } = useTransport();
   const handleShuffle = (): void => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    void toggleShuffleSmooth();
+    toggleShuffle();
   };
   return (
     <View style={styles.header}>
@@ -59,12 +67,17 @@ function UpNextHeader({ label }: { label: string }): ReactElement {
 }
 
 const UpNextItem = memo(function UpNextItem({ row }: { row: UpNextRow }): ReactElement {
+  const onDevice = useIsOnDevice(row.track.library_relpath);
+  // Jump / play-next act on the server queue: local rows stay read-only.
+  const isLocal = usePlaybackOwner() === 'local';
   const jumpTo = usePlayerStore((s) => s.jumpTo);
   const handlePress = (): void => {
+    if (isLocal) return;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     void jumpTo(row.position - 1);
   };
   const handleLongPress = (): void => {
+    if (isLocal) return;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     void queueTrack(row.track, 'next');
   };
@@ -76,13 +89,17 @@ const UpNextItem = memo(function UpNextItem({ row }: { row: UpNextRow }): ReactE
       accessibilityHint="Long-press to play it next"
       onPress={handlePress}
       onLongPress={handleLongPress}
+      disabled={isLocal}
       android_ripple={{ color: '#FFFFFF14' }}
       style={styles.item}
     >
       <Text style={styles.position}>{row.position}</Text>
       <TrackArtwork trackId={row.track.id} size={40} radius={4} />
       <View style={styles.itemText}>
-        <Text style={styles.itemTitle} numberOfLines={1}>{row.track.title}</Text>
+        <View style={styles.itemTitleLine}>
+          {onDevice ? <OnDeviceDot /> : null}
+          <Text style={styles.itemTitle} numberOfLines={1}>{row.track.title}</Text>
+        </View>
         <Text style={styles.itemArtist} numberOfLines={1}>{row.track.artist ?? 'Unknown Artist'}</Text>
       </View>
     </Pressable>
@@ -100,7 +117,8 @@ const styles = StyleSheet.create({
   item: { flexDirection: 'row', alignItems: 'center', gap: 12, minHeight: 56 },
   position: { width: 24, color: '#666', fontSize: 12, textAlign: 'right', fontVariant: ['tabular-nums'] },
   itemText: { flex: 1 },
-  itemTitle: { color: '#E0E0E0', fontSize: 14 },
+  itemTitleLine: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  itemTitle: { flexShrink: 1, color: '#E0E0E0', fontSize: 14 },
   itemArtist: { color: '#9E9E9E', fontSize: 12, marginTop: 2 },
   more: { color: '#666', fontSize: 12, paddingVertical: 12, paddingLeft: 36 },
 });

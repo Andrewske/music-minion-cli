@@ -10,6 +10,7 @@ import type { Track } from '@music-minion/shared';
 import { trackRowSubtitle } from '../../features/home/trackRow';
 import { firstTextEmoji } from '../../features/emoji/displayEmoji';
 import { TrackRow, trackRowText } from './TrackRow';
+import { useIsOnDevice } from '../../stores/localLibraryStore';
 
 interface TrackCardProps {
   track: Track;
@@ -39,6 +40,7 @@ function Trailing({ track }: { track: Track }): ReactElement {
 }
 
 export function TrackCard({ track, isPlaying, onPress, onLongPress, testID }: TrackCardProps): ReactElement {
+  const onDevice = useIsOnDevice(track.library_relpath);
   const handleLongPress = onLongPress
     ? (): void => {
         void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
@@ -54,6 +56,7 @@ export function TrackCard({ track, isPlaying, onPress, onLongPress, testID }: Tr
       subtitle={trackRowSubtitle(track)}
       trailing={<Trailing track={track} />}
       isPlaying={isPlaying}
+      onDevice={onDevice}
       onPress={onPress}
       onLongPress={handleLongPress}
     />

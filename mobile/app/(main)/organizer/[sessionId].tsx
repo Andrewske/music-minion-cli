@@ -15,7 +15,7 @@ import { View, Text, Pressable, TextInput, ActivityIndicator, FlatList } from 'r
 import { useLocalSearchParams, router } from 'expo-router';
 import { useQuery, keepPreviousData } from '@tanstack/react-query';
 import * as Haptics from 'expo-haptics';
-import { Plus } from 'lucide-react-native';
+import { Play, Plus } from 'lucide-react-native';
 import Toast from 'react-native-toast-message';
 import { getSession, getPlaylistsByLibrary, lookupTracks } from '@music-minion/shared';
 import type { Bucket, Playlist } from '@music-minion/shared';
@@ -28,9 +28,15 @@ import { SessionFooter } from '../../../components/organizer/SessionFooter';
 import { SessionSwitcherSheet } from '../../../components/organizer/SessionSwitcherSheet';
 import { useSessionSwitcher } from '../../../hooks/useSessionSwitcher';
 import { UndoSnackbar } from '../../../components/organizer/UndoSnackbar';
+import { OrganizerStatusBar } from '../../../components/organizer/OrganizerStatusBar';
+import { useOrganizerPlayback } from '../../../hooks/useOrganizerPlayback';
+import { bucketBlockedReason } from '../../../features/offline/organizer/gating';
+import { mergeTrackMeta } from '../../../features/offline/organizer/organizerPlayback';
+import { useOrganizerSnapshotStore } from '../../../stores/offlineStores';
 import { useOrganizerUndo } from '../../../hooks/useOrganizerUndo';
 import {
   buildTrackLabels,
+  errorMessage,
   sessionCounts,
   sessionTrackIds,
   trackLabel,
@@ -56,15 +62,15 @@ interface PlaylistInfo {
   isDiscovery: boolean;
 }
 
-/** Name + discovery flag. The picker already cached the list, so this rarely fetches. */
-function usePlaylistInfo(playlistId: number, paramName: string | undefined): PlaylistInfo {
+/** Name + discovery flag. The picker already cached the list, so this rarely fetches (offline: the prepared name). */
+function usePlaylistInfo(playlistId: number, paramName: string | undefined, preparedName: string | undefined): PlaylistInfo {
   const { data: playlists } = useQuery({
     queryKey: ['playlists', 'local'],
     queryFn: () => getPlaylistsByLibrary('local'),
     enabled: !!playlistId,
   });
   const playlist = playlists?.find((p: Playlist) => p.id === playlistId);
-  return { name: paramName ?? playlist?.name ?? 'Playlist', isDiscovery: Boolean(playlist?.discovery_source) };
+  return { name: paramName ?? playlist?.name ?? preparedName ?? 'Playlist', isDiscovery: Boolean(playlist?.discovery_source) };
 }
 
 export default function SessionScreen(): React.JSX.Element {
@@ -81,9 +87,12 @@ export default function SessionScreen(): React.JSX.Element {
     queryFn: () => getSession(sessionId),
     enabled: !!sessionId && !paramPlaylistId,
   });
-  const playlistId = paramPlaylistId || (sessionData?.playlist_id ?? 0);
-  const { name: playlistName, isDiscovery } = usePlaylistInfo(playlistId, params.playlistName);
-  const organizer = usePlaylistOrganizer({ playlistId, enabled: !!playlistId });
+  const preparedMeta = useOrganizerSnapshotStore((s) => s.index.meta[sessionId]);
+  const playlistId = paramPlaylistId || (sessionData?.playlist_id ?? preparedMeta?.playlistId ?? 0);
+  const { name: playlistName, isDiscovery } = usePlaylistInfo(playlistId, params.playlistName, preparedMeta?.playlistName);
+  const organizer = usePlaylistOrganizer({ playlistId, sessionId, enabled: !!playlistId });
+  const gate = { reachable: organizer.reachable, session: organizer.session };
+  const serverBlocked = organizer.blockedReason('createBucket');
   const undo = useOrganizerUndo(organizer);
   const sessions = useSessionSwitcher({
     playlistId,
@@ -96,14 +105,18 @@ export default function SessionScreen(): React.JSX.Element {
   // Resolve names for every track in the session (unassigned + bucket tracks).
   // The id union doesn't change on assign/unassign, so this rarely refetches.
   const allTrackIds = useMemo(() => sessionTrackIds(organizer.session), [organizer.session]);
-  const { data: trackNames, isSuccess: namesLoaded } = useQuery({
+  // Offline the lookup is paused; the prepared snapshot's metadata labels the tracks.
+  const { data: trackNames, isSuccess: lookupLoaded } = useQuery({
     queryKey: ['track-names', allTrackIds],
     queryFn: () => lookupTracks(allTrackIds),
-    enabled: allTrackIds.length > 0,
+    enabled: allTrackIds.length > 0 && organizer.reachable,
     placeholderData: keepPreviousData,
     staleTime: 10 * 60 * 1000,
   });
-  const labels = useMemo(() => buildTrackLabels(trackNames), [trackNames]);
+  const trackMeta = useMemo(() => mergeTrackMeta(organizer.preparedTracks, trackNames), [organizer.preparedTracks, trackNames]);
+  const labels = useMemo(() => buildTrackLabels(Object.values(trackMeta)), [trackMeta]);
+  const namesLoaded = lookupLoaded || organizer.source === 'prepared';
+  const playback = useOrganizerPlayback(organizer.session, trackMeta, organizer.reachable);
   const getTrackLabel = useCallback(
     (trackId: number): string => trackLabel(labels, trackId, namesLoaded),
     [labels, namesLoaded]
@@ -117,8 +130,8 @@ export default function SessionScreen(): React.JSX.Element {
       await organizer.createBucket(name);
       setNewBucketName('');
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    } catch {
-      Toast.show({ type: 'error', text1: 'Failed to create bucket' });
+    } catch (err) {
+      Toast.show({ type: 'error', text1: 'Failed to create bucket', text2: errorMessage(err) });
     }
   }, [newBucketName, organizer]);
 
@@ -127,8 +140,8 @@ export default function SessionScreen(): React.JSX.Element {
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy);
       await organizer.applyOrder();
       Toast.show({ type: 'success', text1: 'Order applied!' });
-    } catch {
-      Toast.show({ type: 'error', text1: 'Failed to apply' });
+    } catch (err) {
+      Toast.show({ type: 'error', text1: 'Failed to apply', text2: errorMessage(err) });
     }
   }, [organizer]);
 
@@ -154,8 +167,8 @@ export default function SessionScreen(): React.JSX.Element {
       try {
         await organizer.unassignTrack(bucket.id, trackId);
         offerUndo({ kind: 'removed', bucketId: bucket.id, bucketName: bucket.name, trackId });
-      } catch {
-        Toast.show({ type: 'error', text1: 'Failed to remove', text2: 'The track is still in the bucket' });
+      } catch (err) {
+        Toast.show({ type: 'error', text1: 'Failed to remove', text2: errorMessage(err) });
       }
     },
     [organizer, offerUndo]
@@ -171,14 +184,23 @@ export default function SessionScreen(): React.JSX.Element {
       try {
         await organizer.assignTrack(bucket.id, trackId);
         offerUndo({ kind: 'added', bucketId: bucket.id, bucketName: bucket.name, trackId });
-      } catch {
-        Toast.show({ type: 'error', text1: 'Failed to assign' });
+      } catch (err) {
+        Toast.show({ type: 'error', text1: 'Failed to assign', text2: errorMessage(err) });
       } finally {
         assigningRef.current = false;
       }
     },
     [organizer, pickingTrackId, offerUndo]
   );
+
+  const handlePlay = useCallback(async (): Promise<void> => {
+    const started = await playback.play(null).catch(() => false);
+    if (!started) Toast.show({ type: 'error', text1: 'Nothing to play', text2: organizer.reachable ? undefined : 'No unassigned track has a file on this phone' });
+  }, [playback, organizer.reachable]);
+
+  if (!organizer.session && !organizer.isLoading && !sessionLoading && !organizer.reachable) {
+    return <NotPrepared playlistName={playlistName} />;
+  }
 
   if (sessionLoading || organizer.isLoading) {
     return (
@@ -204,18 +226,22 @@ export default function SessionScreen(): React.JSX.Element {
           onChangeText={setNewBucketName}
           onSubmitEditing={handleCreateBucket}
           returnKeyType="done"
+          editable={serverBlocked === null}
         />
         <Pressable
           testID="create-bucket-btn"
           accessibilityRole="button"
           accessibilityLabel="Add bucket"
-          className="bg-primary rounded-lg px-4 flex-row items-center gap-1"
+          accessibilityState={{ disabled: serverBlocked !== null }}
+          disabled={serverBlocked !== null}
+          className={`bg-primary rounded-lg px-4 flex-row items-center gap-1 ${serverBlocked ? 'opacity-40' : ''}`}
           onPress={handleCreateBucket}
         >
           <Plus size={18} color="#FFFFFF" />
           <Text className="text-white font-semibold">Add</Text>
         </Pressable>
       </View>
+      {serverBlocked ? <Text testID="create-bucket-blocked" className="text-text-secondary text-xs px-4 -mt-3 mb-3">New buckets · {serverBlocked}</Text> : null}
 
       <View className="px-4">
         {organizer.buckets.map((bucket, index) => (
@@ -229,6 +255,7 @@ export default function SessionScreen(): React.JSX.Element {
             onDeleteBucket={organizer.deleteBucket}
             isFirst={index === 0}
             isLast={index === organizer.buckets.length - 1}
+            actionsBlockedReason={organizer.blockedReason('moveBucket')}
           />
         ))}
         {organizer.buckets.length === 0 && (
@@ -237,9 +264,24 @@ export default function SessionScreen(): React.JSX.Element {
       </View>
 
       {counts.unassigned > 0 && (
-        <View className="px-4 mt-6 mb-2">
-          <Text className="text-text-primary text-lg font-bold">Unassigned ({counts.unassigned})</Text>
-          <Text className="text-text-secondary text-xs mt-1">Tap a track to choose its bucket</Text>
+        <View className="px-4 mt-6 mb-2 flex-row items-center">
+          <View className="flex-1">
+            <Text className="text-text-primary text-lg font-bold">Unassigned ({counts.unassigned})</Text>
+            <Text className="text-text-secondary text-xs mt-1">
+              {organizer.reachable ? 'Tap a track to choose its bucket' : `Tap a track to choose its bucket · ${playback.onDeviceCount} on device`}
+            </Text>
+          </View>
+          <Pressable
+            testID="organizer-play-unassigned"
+            accessibilityRole="button"
+            accessibilityLabel="Play unassigned tracks"
+            accessibilityState={{ disabled: !playback.canPlay }}
+            disabled={!playback.canPlay}
+            onPress={() => void handlePlay()}
+            className={`bg-primary rounded-full p-2.5 ${playback.canPlay ? '' : 'opacity-40'}`}
+          >
+            <Play size={18} color="#FFFFFF" />
+          </Pressable>
         </View>
       )}
     </View>
@@ -253,7 +295,14 @@ export default function SessionScreen(): React.JSX.Element {
         counts={counts}
         onBack={backToPicker}
         onOpenSessions={organizer.session ? () => setSessionsOpen(true) : undefined}
-        sessionsDisabled={sessions.isChanging}
+        sessionsDisabled={sessions.isChanging || organizer.blockedReason('sessions') !== null}
+      />
+      <OrganizerStatusBar
+        reachable={organizer.reachable}
+        asOf={organizer.asOf}
+        pending={organizer.pendingCount}
+        conflicts={organizer.conflictCount}
+        syncing={organizer.syncing || sessions.syncing}
       />
       <View className="flex-1">
         <FlatList
@@ -280,6 +329,7 @@ export default function SessionScreen(): React.JSX.Element {
         onFinish={sessions.confirmFinish}
         isApplying={organizer.isApplying}
         isFinishing={sessions.isChanging}
+        blockedReason={organizer.blockedReason('apply')}
       />
       <BucketPickerSheet
         visible={pickingTrackId !== null}
@@ -287,6 +337,7 @@ export default function SessionScreen(): React.JSX.Element {
         buckets={organizer.buckets}
         onPick={handlePickBucket}
         onClose={() => setPickingTrackId(null)}
+        blockedReason={(bucket) => bucketBlockedReason(bucket, 'assign', gate)}
       />
       {organizer.session ? (
         <SessionSwitcherSheet
@@ -301,6 +352,20 @@ export default function SessionScreen(): React.JSX.Element {
           onDelete={(id) => closeThen(setSessionsOpen, () => sessions.deleteSession(id))}
         />
       ) : null}
+    </View>
+  );
+}
+
+/** Offline and this session was never prepared: say how to fix it. */
+function NotPrepared({ playlistName }: { playlistName: string }): React.JSX.Element {
+  return (
+    <View className="flex-1 bg-background">
+      <ScreenHeader title={playlistName} onBack={backToPicker} backLabel="Back to playlists" backTestID="organizer-back-btn" />
+      <View className="flex-1 justify-center items-center px-8">
+        <Text testID="organizer-not-prepared" className="text-text-secondary text-center">
+          Offline, and this session is not prepared. Turn it on under Settings › Prepare offline while connected.
+        </Text>
+      </View>
     </View>
   );
 }

@@ -15,13 +15,15 @@ export interface TrackRowProps {
   subtitle: string;
   trailing?: ReactNode;
   isPlaying?: boolean;
+  /** Plays from a file on this phone (local library index hit). */
+  onDevice?: boolean;
   onPress?: () => void;
   onLongPress?: () => void;
   testID?: string;
 }
 
 export function TrackRow(props: TrackRowProps): ReactElement {
-  const { artworkId, title, subtitle, trailing, isPlaying = false, onPress, onLongPress, testID } = props;
+  const { artworkId, title, subtitle, trailing, isPlaying = false, onDevice = false, onPress, onLongPress, testID } = props;
   return (
     <Pressable
       testID={testID}
@@ -36,9 +38,12 @@ export function TrackRow(props: TrackRowProps): ReactElement {
     >
       <TrackArtwork trackId={artworkId} isPlaying={isPlaying} />
       <View style={styles.info}>
-        <Text style={[styles.title, isPlaying && styles.titlePlaying]} numberOfLines={1}>
-          {title}
-        </Text>
+        <View style={styles.titleLine}>
+          {onDevice ? <OnDeviceDot /> : null}
+          <Text style={[styles.title, isPlaying && styles.titlePlaying]} numberOfLines={1}>
+            {title}
+          </Text>
+        </View>
         <Text style={styles.subtitle} numberOfLines={1}>
           {subtitle}
         </Text>
@@ -47,6 +52,15 @@ export function TrackRow(props: TrackRowProps): ReactElement {
     </Pressable>
   );
 }
+
+/** Small green dot: this track plays from the phone, not the server. */
+export function OnDeviceDot(): ReactElement {
+  return <View style={dotStyles.dot} accessibilityLabel="On device" testID="track-on-device" />;
+}
+
+const dotStyles = StyleSheet.create({
+  dot: { width: 6, height: 6, borderRadius: 3, backgroundColor: '#4CAF50' },
+});
 
 export const trackRowText = StyleSheet.create({
   meta: {
@@ -76,7 +90,13 @@ const styles = StyleSheet.create({
   info: {
     flex: 1,
   },
+  titleLine: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
   title: {
+    flexShrink: 1,
     color: '#E0E0E0',
     fontSize: 15,
     fontWeight: '500',

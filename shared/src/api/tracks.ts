@@ -65,6 +65,10 @@ export interface TrackName {
   id: number;
   title: string | null;
   artist: string | null;
+  /** Path relative to the music library root (Syncthing join key for on-device playback); null when not a library file. */
+  library_relpath?: string | null;
+  /** Seconds (tracks.duration); null when unknown. */
+  duration?: number | null;
 }
 
 /** Resolve {id, title, artist} for a batch of track ids. Unknown ids are omitted. */

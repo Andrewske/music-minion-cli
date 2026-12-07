@@ -151,6 +151,21 @@ export async function renameSession(sessionId: string, name: string | null): Pro
   }
 }
 
+/** Every playlist's active session (read-only; mobile Prepare offline). */
+export interface ActiveSessionSummary {
+  id: string;
+  playlist_id: number;
+  playlist_name: string;
+  name: string | null;
+  last_opened_at: string | null;
+  bucket_count: number;
+  assigned_count: number;
+}
+
+export async function listActiveSessions(): Promise<ActiveSessionSummary[]> {
+  return getDefaultApiClient().request<ActiveSessionSummary[]>('/buckets/sessions/active');
+}
+
 export async function getSession(sessionId: string): Promise<BucketSession> {
   return getDefaultApiClient().request<BucketSession>(`/buckets/sessions/${sessionId}`);
 }

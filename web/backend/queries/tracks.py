@@ -2,6 +2,7 @@
 
 from typing import Sequence
 
+from ..library_relpath import configured_library_roots, compute_library_relpath
 from ..sc_likes import liked_soundcloud_ids
 from .emojis import batch_fetch_track_emojis
 
@@ -20,6 +21,7 @@ def batch_fetch_tracks_with_metadata(
 
     Returns:
         List of track dicts with all columns + emojis array + sc_liked
+        + library_relpath
     """
     if not track_ids:
         return []
@@ -40,10 +42,12 @@ def batch_fetch_tracks_with_metadata(
         db_conn, (t.get("soundcloud_id") for t in tracks_by_id.values())
     )
 
-    # Add emojis and the SoundCloud like flag to each track
+    # Add emojis, the SoundCloud like flag and the library relpath to each track
+    roots = configured_library_roots()
     for track_id, track in tracks_by_id.items():
         track["emojis"] = emojis_by_track.get(track_id, [])
         track["sc_liked"] = track.get("soundcloud_id") in liked
+        track["library_relpath"] = compute_library_relpath(track.get("local_path"), roots)
 
     # Preserve order if requested
     if preserve_order:

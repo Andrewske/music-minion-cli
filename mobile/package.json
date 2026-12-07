@@ -19,7 +19,7 @@
     "@react-native-async-storage/async-storage": "2.2.0",
     "@react-native-community/slider": "5.1.2",
     "@react-navigation/drawer": "^7.14.4",
-    "@rntp/player": "^5.0.0",
+    "@rntp/player": "5.13.0",
     "@tanstack/react-query": "^5.51.0",
     "expo": "~55.0.31",
     "expo-application": "~55.0.19",

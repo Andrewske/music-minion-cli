@@ -5,8 +5,13 @@
  * → recordComparison → next pair. Vote lock prevents double-submits while
  * the POST is in flight.
  * Portrait locked (handled via app.json orientation per-screen in future).
+ *
+ * Offline (API unreachable or Offline mode on): prepared playlists only, pairs
+ * picked on the phone, votes queued in the outbox (components/comparison/
+ * OfflineComparison.tsx). `selectComparisonView` is the single online/offline
+ * switch; an online session in progress is left exactly as it was.
  */
-import { useState, useCallback, useRef, type ReactNode } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import { View, Text, Pressable } from 'react-native';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import Toast from 'react-native-toast-message';
@@ -21,23 +26,38 @@ import type {
   ComparisonProgress,
   RecordComparisonRequest,
 } from '@music-minion/shared';
-import { SwipeableComparisonCard } from '../../components/comparison/SwipeableComparisonCard';
-import { VoteButtons } from '../../components/comparison/VoteButtons';
-import { SessionHeader } from '../../components/comparison/SessionHeader';
-import { ScreenHeader } from '../../components/ScreenHeader';
+import { CompareFrame, ComparingView } from '../../components/comparison/ComparingView';
+import { OfflineComparisonSession, OfflinePlaylistPicker } from '../../components/comparison/OfflineComparison';
+import type { OfflinePlaylistChoice } from '../../components/comparison/OfflineComparison';
 import { PlaylistPicker } from '../../components/PlaylistPicker';
 import { PartyPopper } from 'lucide-react-native';
-import { useComparisonPlayback } from '../../hooks/useComparisonPlayback';
 import { selectComparablePlaylists } from '../../features/comparison/comparisonState';
+import { selectComparisonView } from '../../features/comparison/comparisonMode';
+import { isApiReachable } from '../../features/offline/connectivity/connectivity';
+import { useConnectivityStore } from '../../stores/offlineStores';
 
 type ScreenState =
   | { phase: 'picking' }
   | { phase: 'comparing'; playlistId: number; playlistName: string; pair: ComparisonPair }
   | { phase: 'complete'; progress: ComparisonProgress };
 
-export default function ComparisonScreen() {
+export default function ComparisonScreen(): React.JSX.Element {
+  const apiReachable = useConnectivityStore(isApiReachable);
+  const [offlinePlaylist, setOfflinePlaylist] = useState<OfflinePlaylistChoice | null>(null);
+  const [onlineSessionActive, setOnlineSessionActive] = useState(false);
+  const view = selectComparisonView({ apiReachable, offlineSessionActive: offlinePlaylist !== null, onlineSessionActive });
+  if (view === 'offline-session' && offlinePlaylist) {
+    return <OfflineComparisonSession playlist={offlinePlaylist} onExit={() => setOfflinePlaylist(null)} />;
+  }
+  if (view === 'offline-picker') return <OfflinePlaylistPicker onSelect={setOfflinePlaylist} />;
+  return <OnlineComparison onSessionChange={setOnlineSessionActive} />;
+}
+
+function OnlineComparison({ onSessionChange }: { onSessionChange: (active: boolean) => void }): React.JSX.Element {
   const queryClient = useQueryClient();
   const [screen, setScreen] = useState<ScreenState>({ phase: 'picking' });
+  const sessionActive = screen.phase !== 'picking';
+  useEffect(() => { onSessionChange(sessionActive); }, [sessionActive, onSessionChange]);
   const [voteCount, setVoteCount] = useState(0);
   const pendingVoteRef = useRef(false);
 
@@ -197,82 +217,4 @@ export default function ComparisonScreen() {
 function compareSubtitle(playlist: Playlist): string {
   const size = `${playlist.track_count} tracks`;
   return playlist.description ? `${size} · ${playlist.description}` : size;
-}
-
-/** Picker / loading / done states: the Compare header over the body. */
-function CompareFrame({ children }: { children: ReactNode }): React.JSX.Element {
-  return (
-    <View className="flex-1 bg-background">
-      <ScreenHeader title="Compare" />
-      {children}
-    </View>
-  );
-}
-
-interface ComparingViewProps {
-  playlistName: string;
-  pair: ComparisonPair;
-  voteCount: number;
-  voting: boolean;
-  onVoteA: () => void;
-  onVoteB: () => void;
-  onExit: () => void;
-}
-
-/**
- * One-screen session: header, two flex cards, vote buttons pinned at the
- * bottom. No ScrollView and no bottom offsets: this screen's container
- * already ends above the root-level PlayerBar (which pads itself for the
- * bottom inset), so flex layout keeps the buttons visible.
- */
-function ComparingView({
-  playlistName,
-  pair,
-  voteCount,
-  voting,
-  onVoteA,
-  onVoteB,
-  onExit,
-}: ComparingViewProps): React.JSX.Element {
-  const { playStateFor, toggle, playingElsewhere } = useComparisonPlayback(pair);
-
-  return (
-    <View testID="comparison-session" className="flex-1 bg-background">
-      <SessionHeader playlistName={playlistName} voteCount={voteCount} onExit={onExit} />
-
-      <View className="flex-1 pb-3">
-        <SwipeableComparisonCard
-          track={pair.track_a}
-          label="A"
-          onVote={onVoteA}
-          onPress={() => toggle(pair.track_a)}
-          playState={playStateFor(pair.track_a.id)}
-          playingElsewhere={playingElsewhere}
-          disabled={voting}
-        />
-        <View className="items-center py-1">
-          <Text className="text-text-secondary font-bold text-xs tracking-widest">VS</Text>
-        </View>
-        <SwipeableComparisonCard
-          track={pair.track_b}
-          label="B"
-          onVote={onVoteB}
-          onPress={() => toggle(pair.track_b)}
-          playState={playStateFor(pair.track_b.id)}
-          playingElsewhere={playingElsewhere}
-          disabled={voting}
-        />
-      </View>
-
-      <View className="pb-3">
-        <VoteButtons
-          trackATitle={pair.track_a.title}
-          trackBTitle={pair.track_b.title}
-          onVoteA={onVoteA}
-          onVoteB={onVoteB}
-          disabled={voting}
-        />
-      </View>
-    </View>
-  );
 }

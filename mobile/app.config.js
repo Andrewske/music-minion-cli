@@ -27,12 +27,22 @@ const resolveVersion = () => {
   return { versionCode, versionName: `1.${versionCode}+${sha}` };
 };
 
+// Test builds can install beside the real app: MM_ANDROID_PACKAGE gives them
+// their own application id (and data), MM_APP_NAME a distinct launcher label.
+const testOverrides = (config) => ({
+  ...(process.env.MM_APP_NAME ? { name: process.env.MM_APP_NAME } : {}),
+  package: process.env.MM_ANDROID_PACKAGE ?? config.android?.package,
+});
+
 module.exports = ({ config }) => {
   const { versionCode, versionName } = resolveVersion();
+  const overrides = testOverrides(config);
   return {
     ...config,
+    ...(overrides.name ? { name: overrides.name } : {}),
     android: {
       ...config.android,
+      package: overrides.package,
       versionCode,
       // android.version only sets versionName; expo.version (and with it the
       // appVersion runtimeVersion) stays fixed.

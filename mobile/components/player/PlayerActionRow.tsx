@@ -14,6 +14,8 @@ import Toast from 'react-native-toast-message';
 import { Heart, ListMusic, ListPlus, MonitorSpeaker } from 'lucide-react-native';
 import type { LucideIcon } from 'lucide-react-native';
 import { usePlayerStore } from '../../stores/playerStore';
+import { usePlaybackOwner } from './usePlayerView';
+import { canTransferDevice } from '../../features/local-player/facade';
 
 const LIKED = '#FF5252';
 const ACCENT = '#7C4DFF';
@@ -28,11 +30,14 @@ interface PlayerActionRowProps {
 /** Memoized: callers pass stable (useCallback) handlers. */
 export const PlayerActionRow = memo(function PlayerActionRow({ onAdd, onDevices, onQueue }: PlayerActionRowProps): ReactElement {
   const isRemote = usePlayerStore((s) => !s.isThisDeviceActive);
+  // Local mode: the phone plays on its own; there is no device to transfer to.
+  const showDevice = canTransferDevice(usePlaybackOwner());
   return (
     <View style={styles.row}>
-      <LikeButton />
+      {/* Like acts on the server's current track: hidden while the phone plays locally. */}
+      {showDevice ? <LikeButton /> : null}
       <ActionButton icon={ListPlus} label="Add" testID="now-playing-add" onPress={onAdd} />
-      <ActionButton icon={MonitorSpeaker} label="Device" testID="now-playing-devices" onPress={onDevices} color={isRemote ? ACCENT : undefined} />
+      {showDevice ? <ActionButton icon={MonitorSpeaker} label="Device" testID="now-playing-devices" onPress={onDevices} color={isRemote ? ACCENT : undefined} /> : null}
       <ActionButton icon={ListMusic} label="Queue" testID="now-playing-queue" onPress={onQueue} />
     </View>
   );

@@ -23,9 +23,9 @@
 
 ## Android App: Offline audio cache
 **Priority:** P2/Medium
-**Context:** Download top-rated tracks locally to device for playback without Tailscale connectivity. RNTP supports local file playback natively. Needs: download queue UI, storage management (quota), cache invalidation (track updated on server), offline/online mode switching. Backend already streams files — this intercepts those streams and stores them locally via react-native-fs or expo-file-system.
-**Effort:** L (human) → ~2 hrs (CC)
-**Depends on:** Phase 4 (RNTP player) must be complete. Should be its own separate plan.
+**Context:** Superseded by `docs/offline-mobile-plan.md` (2026-11-30): play the Syncthing copy of `~/Music` already on the phone via SAF, local player, durable outbox for offline history + organizer edits. Needs RNTP 5.0.0 -> 5.13.0 upgrade first (5.0.0 is HTTP-only on Android). Downloads (this entry's original idea) are Phase 6 of that plan.
+**Effort:** XL, ~8-10 CC sessions across 6 PRs
+**Depends on:** Phase 0 spikes in the plan.
 **Added:** 2026-03-18 via /plan-ceo-review
 
 ## Discovery: CLI command with full parity

@@ -1,0 +1,114 @@
+# Offline organizer (offline plan Phase 4a): assign 3 tracks in airplane
+# mode, kill + relaunch offline, reconnect, and the outbox drains.
+#
+# WRITES DATA. Hermetic backend only (same guards as organizer_sessions.yml).
+# Seed: one manual playlist "E2E Organizer" (8 tracks) whose active session
+# has two unlinked buckets and nothing assigned. Run:
+#
+#   maestro --device emulator-5554 test -e MM_HERMETIC_BACKEND=1 \
+#     .maestro/hermetic/organizer_offline.yml
+#
+# Then assert server state on the host, e.g.
+#   curl -s localhost:8642/api/buckets/sessions/active   # assigned_count == 3
+appId: com.musicminion.app
+---
+- assertTrue:
+    condition: ${typeof MM_HERMETIC_BACKEND !== 'undefined' && MM_HERMETIC_BACKEND == '1'}
+    label: "Opt-in: MM_HERMETIC_BACKEND=1 (snapshot backend only)"
+- setAirplaneMode: disabled
+- launchApp:
+    clearState: true
+- extendedWaitUntil:
+    visible:
+      id: "nav-open"
+    timeout: 30000
+- runFlow:
+    file: ../subflows/nav_to.yml
+    env:
+      DEST: "settings"
+- tapOn:
+    id: "settings-server-toggle"
+- copyTextFrom:
+    id: "settings-server-url"
+- assertTrue:
+    condition: ${maestro.copiedText.indexOf('http://10.0.2.2:8642/') === 0}
+    label: "App talks to the snapshot backend (http://10.0.2.2:8642/), not the live pi"
+
+# ── online: open the session (the startup refresh prepares it by default) ──
+- runFlow:
+    file: ../subflows/nav_to.yml
+    env:
+      DEST: "organize"
+- extendedWaitUntil:
+    visible:
+      id: "organizer-playlist-option"
+    timeout: 30000
+- tapOn:
+    id: "organizer-playlist-option"
+- extendedWaitUntil:
+    visible:
+      id: "organizer-session-counts"
+      text: ".*0/8 sorted.*"
+    timeout: 30000
+
+# ── offline: assign 3 ──────────────────────────────────────────────────
+- setAirplaneMode: enabled
+- extendedWaitUntil:
+    visible:
+      id: "organizer-status"
+      text: "Offline.*"
+    timeout: 90000
+- assertVisible:
+    id: "organizer-footer-blocked"
+- repeat:
+    times: 3
+    commands:
+      - tapOn:
+          id: "track-row"
+      - tapOn:
+          id: "bucket-option-0"
+      - extendedWaitUntil:
+          notVisible:
+            id: "bucket-picker-sheet"
+          timeout: 10000
+- extendedWaitUntil:
+    visible:
+      id: "organizer-session-counts"
+      text: ".*3/8 sorted · 5 left.*"
+    timeout: 15000
+- assertVisible:
+    id: "organizer-status"
+    text: ".*3 waiting to sync.*"
+
+# ── kill + relaunch offline: the prepared session + outbox come back ────
+- stopApp
+- launchApp
+- extendedWaitUntil:
+    visible:
+      id: "nav-open"
+    timeout: 30000
+- runFlow:
+    file: ../subflows/nav_to.yml
+    env:
+      DEST: "organize"
+- extendedWaitUntil:
+    visible:
+      id: "organizer-prepared-session"
+    timeout: 30000
+- tapOn:
+    id: "organizer-prepared-session"
+- extendedWaitUntil:
+    visible:
+      id: "organizer-session-counts"
+      text: ".*3/8 sorted · 5 left.*"
+    timeout: 30000
+
+# ── reconnect: the outbox drains, server truth matches ─────────────────
+- setAirplaneMode: disabled
+- extendedWaitUntil:
+    notVisible:
+      id: "organizer-status"
+    timeout: 120000
+- assertVisible:
+    id: "organizer-session-counts"
+    text: ".*3/8 sorted · 5 left.*"

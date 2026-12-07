@@ -24,11 +24,17 @@ def track_id() -> int:
 def test_add_list_remove_roundtrip(track_id: int) -> None:
     playlist_id = create_playlist("Set Ideas", playlist_type="manual")
 
-    assert client.post(f"/api/playlists/{playlist_id}/tracks/{track_id}").status_code == 200
+    assert (
+        client.post(f"/api/playlists/{playlist_id}/tracks/{track_id}").status_code
+        == 200
+    )
     listed = client.get(f"/api/tracks/{track_id}/playlists").json()
     assert listed == [{"id": playlist_id, "name": "Set Ideas"}]
 
-    assert client.delete(f"/api/playlists/{playlist_id}/tracks/{track_id}").status_code == 200
+    assert (
+        client.delete(f"/api/playlists/{playlist_id}/tracks/{track_id}").status_code
+        == 200
+    )
     assert client.get(f"/api/tracks/{track_id}/playlists").json() == []
 
 
@@ -66,6 +72,28 @@ def test_local_playlist_rejects_track_without_file() -> None:
 
 
 def test_create_playlist_honors_library() -> None:
-    response = client.post("/api/playlists", json={"name": "Pinned Local", "library": "local"})
+    response = client.post(
+        "/api/playlists", json={"name": "Pinned Local", "library": "local"}
+    )
     assert response.status_code == 200
     assert response.json()["library"] == "local"
+
+
+def test_playlist_tracks_include_duration() -> None:
+    """Prepared offline snapshots copy lengths from this payload; without
+    them the phone's player showed elapsed / 0:00 and could not seek."""
+    with get_db_connection() as conn:
+        cursor = conn.execute(
+            "INSERT INTO tracks (title, artist, local_path, source, duration)"
+            " VALUES ('Long', 'Artist', '/music/long.mp3', 'local', 241.5)"
+        )
+        conn.commit()
+        long_id = cursor.lastrowid
+    playlist_id = create_playlist("Lengths", playlist_type="manual")
+    client.post(f"/api/playlists/{playlist_id}/tracks/{long_id}")
+
+    tracks = client.get(f"/api/playlists/{playlist_id}/tracks").json()["tracks"]
+    assert tracks[0]["duration"] == 241.5
+
+    looked_up = client.post("/api/tracks/lookup", json={"ids": [long_id]}).json()
+    assert looked_up[0]["duration"] == 241.5

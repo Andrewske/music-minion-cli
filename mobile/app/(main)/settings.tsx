@@ -1,6 +1,7 @@
 /**
  * Settings — connection status + latency up top, then the collapsible Server
- * section (raw URL), Import (also the share-intent landing spot) and updates.
+ * section (raw URL), Local music (on-device files), Offline (mode toggle,
+ * prepared playlists, pending changes), Import (also the share-intent landing spot) and updates.
  */
 import type { ReactElement } from 'react';
 import { ScrollView, View } from 'react-native';
@@ -11,6 +12,8 @@ import { useServerLatency } from '../../hooks/useServerLatency';
 import { AppUpdateSection } from '../../components/settings/AppUpdateSection';
 import { ConnectionCard } from '../../components/settings/ConnectionCard';
 import { ImportSection } from '../../components/settings/ImportSection';
+import { LocalMusicSection } from '../../components/settings/LocalMusicSection';
+import { OfflineSection } from '../../components/settings/OfflineSection';
 import { ServerSection } from '../../components/settings/ServerSection';
 import { HeaderIconButton, ScreenHeader } from '../../components/ScreenHeader';
 
@@ -33,6 +36,8 @@ export default function SettingsScreen(): ReactElement {
         <View className="px-4 pt-2">
           <ConnectionCard serverUrl={serverUrl} wsStatus={status} reading={reading} onReconnect={reconnect} />
           <ServerSection serverUrl={serverUrl} saveServerUrl={saveServerUrl} onSaved={reconnect} />
+          <LocalMusicSection />
+          <OfflineSection />
           <ImportSection />
           <AppUpdateSection />
         </View>

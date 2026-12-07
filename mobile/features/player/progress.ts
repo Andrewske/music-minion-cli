@@ -47,3 +47,28 @@ export function progressFraction(positionSec: number, durationSec: number | unde
   if (!durationSec || durationSec <= 0 || !Number.isFinite(positionSec)) return 0;
   return Math.min(1, Math.max(0, positionSec / durationSec));
 }
+
+/**
+ * Track length for the seek slider and progress line. The track's own
+ * duration wins; tracks without one (prepared snapshots taken before the
+ * playlist payload carried lengths, server tracks with no duration) fall
+ * back to the length RNTP reports for the loaded item. undefined = unknown.
+ */
+export function effectiveDurationSec(trackSec: number | null | undefined, nativeSec: number | null | undefined): number | undefined {
+  if (trackSec && trackSec > 0 && Number.isFinite(trackSec)) return trackSec;
+  if (nativeSec && nativeSec > 0 && Number.isFinite(nativeSec)) return nativeSec;
+  return undefined;
+}
+
+/**
+ * A paused track with no stored length (restored queue, snapshot prepared
+ * before lengths existed) still needs ticks until RNTP finishes preparing it
+ * and reports one, or the slider stays at 0:00. Only when the audio is here.
+ */
+export function awaitingNativeLength(
+  audioHere: boolean,
+  trackSec: number | null | undefined,
+  nativeSec: number | null | undefined,
+): boolean {
+  return audioHere && !(trackSec && trackSec > 0) && !(nativeSec && nativeSec > 0);
+}
