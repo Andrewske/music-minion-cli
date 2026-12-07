@@ -62,18 +62,13 @@ export default function HomeScreen(): ReactElement {
     [isSearching, searchResults, queue]
   );
 
+  // Search results and queue rows both play "this row onward" as an explicit
+  // id list ('feed' context). The server resolves neither 'search' nor a
+  // 'track' context without ids (empty queue → 400 "No tracks in queue").
   const handlePlayTrack = useCallback((track: Track, index: number) => {
-    if (isSearching) {
-      // Backend never implemented the 'search' context (resolves to an empty
-      // queue → 400 "No tracks in queue"). Queue the tapped result through the
-      // rest of the results as an explicit id list — same pattern as the
-      // artist page ('feed' context = play these ids in order).
-      const trackIds = displayTracks.slice(index).map((t) => t.id);
-      play(track, { type: 'feed', track_ids: trackIds, shuffle: false });
-    } else {
-      play(track, { type: 'track', start_index: index });
-    }
-  }, [play, isSearching, displayTracks]);
+    const trackIds = displayTracks.slice(index).map((t) => t.id);
+    play(track, { type: 'feed', track_ids: trackIds, shuffle: false });
+  }, [play, displayTracks]);
   const actions = useTrackActions(handlePlayTrack);
 
   const clearSearch = useCallback(() => {
