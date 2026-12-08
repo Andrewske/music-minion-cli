@@ -17,6 +17,7 @@ import { ActivityIndicator, Alert, Modal, Pressable, ScrollView, StyleSheet, Tex
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Check, Pencil, Plus, Trash2 } from 'lucide-react-native';
 import type { BucketSession, SessionSummary } from '@music-minion/shared';
+import { useKeyboardHeight } from '../../hooks/useKeyboardHeight';
 import { useOrganizerSessionList } from '../../hooks/useOrganizerSessions';
 import {
   isDoneStatus,
@@ -40,10 +41,13 @@ interface SessionSwitcherSheetProps {
 
 export function SessionSwitcherSheet(props: SessionSwitcherSheetProps): ReactElement {
   const insets = useSafeAreaInsets();
+  // The rename field sits at the bottom of the sheet: keep it above the keyboard.
+  // The reported height leaves out the nav bar inset under edge-to-edge.
+  const bottomPadding = 16 + insets.bottom + useKeyboardHeight();
   return (
     <Modal visible={props.visible} transparent animationType="slide" onRequestClose={props.onClose} statusBarTranslucent>
       <Pressable testID="session-sheet-backdrop" style={styles.backdrop} onPress={props.onClose} accessibilityLabel="Close sessions" />
-      <View testID="session-sheet" style={[styles.sheet, { paddingBottom: 16 + insets.bottom }]}>
+      <View testID="session-sheet" style={[styles.sheet, { paddingBottom: bottomPadding }]}>
         <View style={styles.grabber} />
         <Text style={styles.heading}>Sessions</Text>
         {props.visible ? <SheetBody {...props} /> : null}
