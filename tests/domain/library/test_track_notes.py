@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from mutagen.aiff import AIFF
 from mutagen.id3 import COMM, ID3, TBPM, TIT2
 from mutagen.mp4 import MP4, MP4FreeForm
 
@@ -87,3 +88,30 @@ def test_unsupported_format(tmp_path: Path) -> None:
     assert not track_notes.supports_notes(path)
     with pytest.raises(ValueError, match="unsupported"):
         track_notes.read_notes(path)
+
+
+@pytest.fixture
+def aiff(tmp_path: Path) -> Path:
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not installed; needed to build an aiff fixture")
+    path = tmp_path / "t.aiff"
+    subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono",
+         "-t", "0.1", "-map_metadata", "-1", str(path)],
+        check=True,
+    )  # fmt: skip
+    return path
+
+
+def test_aiff_round_trip_keeps_other_frames(aiff: Path) -> None:
+    assert track_notes.supports_notes(aiff)
+    assert track_notes.read_notes(aiff) == ""
+    audio = AIFF(aiff)
+    audio.add_tags()
+    audio.tags.add(TIT2(encoding=3, text=["Song"]))
+    audio.save()
+    track_notes.write_notes(aiff, "BHD03 | note")
+    assert track_notes.read_notes(aiff) == "BHD03 | note"
+    assert str(AIFF(aiff).tags["TIT2"]) == "Song"
+    track_notes.write_notes(aiff, "")
+    assert track_notes.read_notes(aiff) == ""

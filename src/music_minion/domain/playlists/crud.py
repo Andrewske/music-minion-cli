@@ -174,13 +174,19 @@ def rename_playlist(playlist_id: int, new_name: str) -> bool:
             raise
 
 
-SET_METADATA_FIELDS = ("soundcloud_url", "recording_track_id", "emoji_id")
+SET_METADATA_FIELDS = (
+    "soundcloud_url",
+    "recording_track_id",
+    "emoji_id",
+    "set_code",
+    "recorded_on",
+)
 
 
 def update_playlist_set_metadata(
     playlist_id: int, fields: dict[str, Any]
 ) -> dict[str, Any] | None:
-    """Set DJ-set metadata (soundcloud_url, recording_track_id, emoji_id).
+    """Set DJ-set metadata (SET_METADATA_FIELDS).
 
     Only keys present in ``fields`` are written; None clears a column.
     Returns the updated playlist row, or None if the playlist doesn't exist.
@@ -300,7 +306,8 @@ def get_all_playlists(
                 discovery_source,
                 soundcloud_url,
                 recording_track_id,
-                emoji_id
+                emoji_id,
+                set_code
             FROM playlists
             WHERE library = ?
             ORDER BY (pin_order IS NULL), pin_order, name
@@ -455,6 +462,7 @@ def get_playlist_tracks(
             SELECT
                 t.*,
                 pt.position,
+                pt.position_ms,
                 pt.added_at,
                 COALESCE(per.rating, 1500.0) as playlist_elo_rating,
                 COALESCE(per.comparison_count, 0) as playlist_elo_comparison_count,

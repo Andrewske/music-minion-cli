@@ -3,6 +3,7 @@
 MP3: the COMM frame with an empty description (Serato's). Other COMM frames
 (iTunNORM, ID3v1 Comment, ...) are left alone.
 M4A: the ©cmt atom.
+AIFF: the same COMM frame, inside the file's ID3 chunk.
 Writes are atomic (copy -> edit temp -> os.replace); every other tag is kept.
 """
 
@@ -11,10 +12,11 @@ import shutil
 from collections.abc import Callable
 from pathlib import Path
 
+from mutagen.aiff import AIFF
 from mutagen.id3 import COMM, ID3, ID3NoHeaderError
 from mutagen.mp4 import MP4
 
-NOTE_SUFFIXES = (".mp3", ".m4a")
+NOTE_SUFFIXES = (".mp3", ".m4a", ".aif", ".aiff")
 _MP4_COMMENT = "©cmt"
 
 
@@ -40,16 +42,34 @@ def _read_mp4(path: Path) -> str:
     return str(values[0])
 
 
+def _read_aiff(path: Path) -> str:
+    tags = AIFF(path).tags
+    frames = _serato_comms(tags) if tags is not None else []
+    return str(frames[0]) if frames else ""
+
+
+def _replace_comment(tags: ID3, notes: str) -> None:
+    for frame in _serato_comms(tags):
+        tags.delall(frame.HashKey)
+    if notes:
+        tags.add(COMM(encoding=3, lang="eng", desc="", text=[notes]))
+
+
 def _write_id3(temp: Path, notes: str) -> None:
     try:
         tags = ID3(temp)
     except ID3NoHeaderError:
         tags = ID3()
-    for frame in _serato_comms(tags):
-        tags.delall(frame.HashKey)
-    if notes:
-        tags.add(COMM(encoding=3, lang="eng", desc="", text=[notes]))
+    _replace_comment(tags, notes)
     tags.save(temp, v2_version=4 if tags.version[1] >= 4 else 3)
+
+
+def _write_aiff(temp: Path, notes: str) -> None:
+    audio = AIFF(temp)
+    if audio.tags is None:
+        audio.add_tags()
+    _replace_comment(audio.tags, notes)
+    audio.save(v2_version=4 if audio.tags.version[1] >= 4 else 3)
 
 
 def _write_mp4(temp: Path, notes: str) -> None:
@@ -62,10 +82,17 @@ def _write_mp4(temp: Path, notes: str) -> None:
     audio.save()
 
 
-_READERS: dict[str, Callable[[Path], str]] = {".mp3": _read_id3, ".m4a": _read_mp4}
+_READERS: dict[str, Callable[[Path], str]] = {
+    ".mp3": _read_id3,
+    ".m4a": _read_mp4,
+    ".aif": _read_aiff,
+    ".aiff": _read_aiff,
+}
 _WRITERS: dict[str, Callable[[Path, str], None]] = {
     ".mp3": _write_id3,
     ".m4a": _write_mp4,
+    ".aif": _write_aiff,
+    ".aiff": _write_aiff,
 }
 
 

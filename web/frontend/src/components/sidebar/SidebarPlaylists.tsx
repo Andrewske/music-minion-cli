@@ -42,6 +42,7 @@ export function SidebarPlaylists({ sidebarExpanded }: SidebarPlaylistsProps): JS
   const isOnHome = location.pathname === '/';
   const isOnComparison = location.pathname.startsWith('/comparison');
   const isOnOrganizer = location.pathname.startsWith('/playlist-organizer');
+  const isOnSets = location.pathname.startsWith('/sets');
 
   const { selectedPlaylistId: comparisonPlaylistId, isComparisonMode } = useComparisonStore();
 
@@ -97,6 +98,8 @@ export function SidebarPlaylists({ sidebarExpanded }: SidebarPlaylistsProps): JS
       // Navigate to comparison with this playlist; the route starts the session
       // (keeps the URL in sync, mirroring the Playlist Organizer pattern).
       navigate({ to: '/comparison/$playlistId', params: { playlistId: String(playlistId) } });
+    } else if (isOnSets && playlists?.find((p) => p.id === playlistId)?.set_code) {
+      navigate({ to: '/sets/$playlistId/rebuild', params: { playlistId: String(playlistId) } });
     } else if (isOnOrganizer) {
       // Navigate to organizer
       navigate({ to: '/playlist-organizer/$playlistId', params: { playlistId: String(playlistId) } });

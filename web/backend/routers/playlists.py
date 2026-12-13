@@ -301,7 +301,7 @@ def update_playlist(playlist_id: int, request: UpdatePlaylistRequest) -> dict:
     """Set a playlist's DJ-set metadata. Only fields present in the body change."""
     from music_minion.domain.playlists.crud import update_playlist_set_metadata
 
-    fields = request.model_dump(exclude_unset=True)
+    fields = request.model_dump(mode="json", exclude_unset=True)
     try:
         playlist = update_playlist_set_metadata(playlist_id, fields)
     except sqlite3.IntegrityError as e:

@@ -134,7 +134,7 @@ def remove_emoji_from_track_mutation(
     Returns:
         Dict with success status and metadata:
         - success: bool - whether removal occurred
-        - protected: bool - whether emoji was protected (bucket/playlist)
+        - protected: bool - whether emoji was protected (bucket/playlist/set)
         - source_type: str | None - source type of removed emoji
         - source_id: str | None - source id of removed emoji
     """
@@ -160,8 +160,8 @@ def remove_emoji_from_track_mutation(
     source_type = row["source_type"]
     found_source_id = row["source_id"]
 
-    # Protected emojis cannot be deleted directly
-    if source_type in ("bucket", "playlist") and not force:
+    # Protected emojis cannot be deleted directly; set tags go with the set entry
+    if source_type in ("bucket", "playlist", "set") and not force:
         return {
             "success": False,
             "protected": True,
@@ -194,7 +194,7 @@ def remove_emoji_from_track_mutation(
 def get_track_emojis_ordered(track_id: int, db_conn) -> list[dict[str, Any]]:
     """Get emojis for track ordered by source priority.
 
-    Priority: playlist → bucket → manual (most authoritative first)
+    Priority: set → playlist → bucket → manual (most authoritative first)
 
     Args:
         track_id: Track database ID
@@ -210,6 +210,7 @@ def get_track_emojis_ordered(track_id: int, db_conn) -> list[dict[str, Any]]:
         WHERE track_id = ?
         ORDER BY
             CASE source_type
+                WHEN 'set' THEN 0
                 WHEN 'playlist' THEN 1
                 WHEN 'bucket' THEN 2
                 WHEN 'manual' THEN 3
