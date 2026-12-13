@@ -38,6 +38,7 @@ function wrapper({ children }: { children: ReactNode }): JSX.Element {
 beforeEach(() => {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   vi.clearAllMocks();
+  getSetDetail.mockResolvedValue(base);
 });
 
 describe('useSetRebuild', () => {
@@ -46,6 +47,7 @@ describe('useSetRebuild', () => {
     await waitFor(() => expect(result.current.detail).toEqual(base));
     const filters = { q: '', bpm: null, band: 6, genres: [] };
     client.setQueryData(setCandidatesKey(7, filters), []);
+    getSetDetail.mockResolvedValue(withEntry); // the server after the add
 
     await act(async () => {
       await result.current.add({ trackId: 9, positionMs: 1000 });
@@ -58,9 +60,26 @@ describe('useSetRebuild', () => {
 
   it('remove updates the entries', async () => {
     getSetDetail.mockResolvedValueOnce(withEntry);
+    removeSetTrack.mockImplementationOnce(() => {
+      getSetDetail.mockResolvedValue(base);
+      return Promise.resolve(base);
+    });
     const { result } = renderHook(() => useSetRebuild(7), { wrapper });
     await waitFor(() => expect(result.current.detail?.entries).toHaveLength(1));
     act(() => result.current.remove(9));
     await waitFor(() => expect(result.current.detail?.entries).toHaveLength(0));
+  });
+});
+
+describe('useSetRebuild ordering', () => {
+  it('refetches the set after a write, so a stale response cannot stick', async () => {
+    const { result } = renderHook(() => useSetRebuild(7), { wrapper });
+    await waitFor(() => expect(result.current.detail).toEqual(base));
+    addSetTrack.mockResolvedValueOnce({ ...base, inserted: true, comment_written: true }); // stale payload
+    getSetDetail.mockResolvedValue(withEntry); // what the server really holds
+    await act(async () => {
+      await result.current.add({ trackId: 9, positionMs: 1000 });
+    });
+    await waitFor(() => expect(result.current.detail?.entries).toHaveLength(1));
   });
 });

@@ -34,7 +34,9 @@ const errorText = (error: unknown): string => (error instanceof Error ? error.me
 
 /**
  * The set and its entries. Every write returns the fresh set, which replaces
- * the cached one; candidates refetch because membership changed.
+ * the cached one at once; the set is refetched when the write settles anyway,
+ * so a slow earlier response landing after a newer one can't leave the list
+ * stale. Candidates refetch because membership changed.
  */
 export function useSetRebuild(playlistId: number): UseSetRebuildResult {
   const queryClient = useQueryClient();
@@ -43,6 +45,9 @@ export function useSetRebuild(playlistId: number): UseSetRebuildResult {
     queryClient.setQueryData(setDetailKey(playlistId), { set: detail.set, entries: detail.entries });
     void queryClient.invalidateQueries({ queryKey: ['set', playlistId, 'candidates'] });
   };
+  const onSettled = (): void => {
+    void queryClient.invalidateQueries({ queryKey: setDetailKey(playlistId), exact: true });
+  };
   const onError = (error: unknown): void => {
     toast.error(`Set update failed: ${errorText(error)}`);
   };
@@ -50,16 +55,19 @@ export function useSetRebuild(playlistId: number): UseSetRebuildResult {
     mutationFn: ({ trackId, positionMs }: TrackAt) => addSetTrack(playlistId, trackId, positionMs),
     onSuccess: onSaved,
     onError,
+    onSettled,
   });
   const retimeMutation = useMutation({
     mutationFn: ({ trackId, positionMs }: TrackAt) => retimeSetTrack(playlistId, trackId, positionMs),
     onSuccess: onSaved,
     onError,
+    onSettled,
   });
   const removeMutation = useMutation({
     mutationFn: (trackId: number) => removeSetTrack(playlistId, trackId),
     onSuccess: onSaved,
     onError,
+    onSettled,
   });
   return {
     detail: query.data,

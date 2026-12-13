@@ -1,5 +1,6 @@
 """Set tracklist rebuild endpoints (#127)."""
 
+import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from mutagen.id3 import COMM, ID3
 from music_minion.core.config import Config, MusicConfig
 from music_minion.core.database import _migrate_v84_set_rebuild, get_db_connection
 from music_minion.domain.library import track_notes
+from music_minion.domain.playlists import set_rebuild
 from music_minion.domain.playlists.crud import create_playlist
 from web.backend.deps import get_config
 from web.backend.main import app
@@ -101,7 +103,7 @@ def test_add_orders_by_time_writes_comment_and_emoji(lib: dict) -> None:
     assert body["inserted"] and body["comment_written"]
     assert track_notes.read_notes(lib["edm"] / "2021/Nov 21/a.mp3") == "BHD03 | sc text"
     assert (
-        track_notes.read_notes(lib["edm"] / "2021/Dec 21/b.mp3") == "BHD03 BHD04 | old"
+        track_notes.read_notes(lib["edm"] / "2021/Dec 21/b.mp3") == "BHD04 BHD03 | old"
     )
     assert _set_emoji_rows(lib["a"], lib["playlist"]) == 1
 
@@ -202,3 +204,77 @@ def test_v84_backfills_set_code_from_emoji_name() -> None:
             "SELECT set_code FROM playlists WHERE id = ?", (playlist_id,)
         ).fetchone()[0]
     assert code == "SWH01"
+
+
+def test_delete_of_non_member_never_touches_the_file(lib: dict) -> None:
+    path = lib["edm"] / "2021/Dec 21/b.mp3"
+    track_notes.write_notes(path, "BHD03 | hand-tagged")
+    response = client.delete(f"/api/sets/{lib['playlist']}/tracks/{lib['b']}")
+    assert response.status_code == 404
+    assert track_notes.read_notes(path) == "BHD03 | hand-tagged"
+
+
+def test_retime_never_re_adds_a_removed_entry(lib: dict) -> None:
+    response = client.patch(
+        f"/api/sets/{lib['playlist']}/tracks/{lib['a']}", json={"position_ms": 5}
+    )
+    assert response.status_code == 404
+    assert client.get(f"/api/sets/{lib['playlist']}").json()["entries"] == []
+    assert _set_emoji_rows(lib["a"], lib["playlist"]) == 0
+
+
+def test_db_failure_after_comment_write_restores_the_comment(
+    lib: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*_args: object) -> bool:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(set_rebuild, "save_set_entry", boom)
+    failing = TestClient(app, raise_server_exceptions=False)
+    response = failing.post(
+        f"/api/sets/{lib['playlist']}/tracks",
+        json={"track_id": lib["a"], "position_ms": 1},
+    )
+    assert response.status_code == 500
+    assert track_notes.read_notes(lib["edm"] / "2021/Nov 21/a.mp3") == "sc text"
+
+
+def test_manual_copy_of_set_emoji_goes_but_set_row_stays(lib: dict) -> None:
+    _add(lib, "a", 1000)
+    with get_db_connection() as conn:
+        conn.execute(
+            "INSERT INTO track_emojis (id, track_id, emoji_id, source_type)"
+            " VALUES ('manual-copy', ?, ?, 'manual')",
+            (lib["a"], EMOJI),
+        )
+        conn.commit()
+    response = client.delete(f"/api/emojis/tracks/{lib['a']}/emojis/{EMOJI}")
+    assert response.json() == {"removed": True, "protected": False}
+    assert _set_emoji_rows(lib["a"], lib["playlist"]) == 1
+
+
+def test_plain_playlist_endpoints_refuse_set_playlists(lib: dict) -> None:
+    response = client.post(f"/api/playlists/{lib['playlist']}/tracks/{lib['a']}")
+    assert response.status_code == 409
+
+
+def test_set_code_is_unique_and_frozen_once_used(lib: dict) -> None:
+    other = create_playlist("Other", playlist_type="manual")
+    dup = client.patch(f"/api/playlists/{other}", json={"set_code": "BHD03"})
+    assert dup.status_code == 400
+    _add(lib, "a", 1000)
+    renamed = client.patch(
+        f"/api/playlists/{lib['playlist']}", json={"set_code": "BHD04"}
+    )
+    assert renamed.status_code == 409
+
+
+def test_fuzzy_finds_partial_artist(lib: dict) -> None:
+    url = f"/api/sets/{lib['playlist']}/candidates"
+    with get_db_connection() as conn:
+        conn.execute(
+            "UPDATE tracks SET artist = 'Skrillex', title = 'Scary Monsters' WHERE id = ?",
+            (lib["a"],),
+        )
+        conn.commit()
+    assert client.get(url, params={"q": "skrill"}).json()[0]["id"] == lib["a"]

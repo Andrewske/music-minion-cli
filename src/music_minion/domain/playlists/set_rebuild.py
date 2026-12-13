@@ -25,7 +25,7 @@ from music_minion.domain.playlists.set_codes import (
 )
 from music_minion.domain.sync.engine import get_file_mtime, mtime_after_own_write
 
-FUZZY_CUTOFF = 50
+FUZZY_CUTOFF = 60  # WRatio: partial names ("skrill") score ~90, noise stays under
 _ENTRY_COLUMNS = (
     "pt.track_id, pt.position, pt.position_ms, t.title, t.artist, t.bpm,"
     " t.genre, t.local_path, t.duration"
@@ -159,6 +159,15 @@ def ensure_set_emoji(
     )
 
 
+def is_in_set(playlist_id: int, track_id: int) -> bool:
+    with get_db_connection() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM playlist_tracks WHERE playlist_id = ? AND track_id = ?",
+            (playlist_id, track_id),
+        ).fetchone()
+    return row is not None
+
+
 def save_set_entry(
     set_row: dict[str, Any], track_id: int, position_ms: int | None
 ) -> bool:
@@ -170,6 +179,20 @@ def save_set_entry(
         _renumber(conn, playlist_id)
         conn.commit()
     return inserted
+
+
+def retime_set_entry(playlist_id: int, track_id: int, position_ms: int | None) -> bool:
+    """Move an existing entry; never inserts. False when the track isn't in the set."""
+    with get_db_connection() as conn:
+        updated = conn.execute(
+            "UPDATE playlist_tracks SET position_ms = ?"
+            " WHERE playlist_id = ? AND track_id = ?",
+            (position_ms, playlist_id, track_id),
+        ).rowcount
+        if updated:
+            _renumber(conn, playlist_id)
+        conn.commit()
+    return bool(updated)
 
 
 def delete_set_entry(set_row: dict[str, Any], track_id: int) -> bool:
@@ -240,7 +263,7 @@ def _rank(tracks: list[dict[str, Any]], q: str, limit: int) -> list[dict[str, An
     hits = process.extract(
         q,
         choices,
-        scorer=fuzz.token_set_ratio,
+        scorer=fuzz.WRatio,
         processor=utils.default_process,
         score_cutoff=FUZZY_CUTOFF,
         limit=limit,

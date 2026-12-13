@@ -19,7 +19,7 @@ from music_minion.domain.playlists.set_codes import (
         (None, "BHD03 |"),
         ("", "BHD03 |"),
         ("sc description", "BHD03 | sc description"),
-        ("BHD04 | sc description", "BHD03 BHD04 | sc description"),
+        ("BHD04 | sc description", "BHD04 BHD03 | sc description"),
         ("BHD03 | already", "BHD03 | already"),
         ("1612 - elo note", "BHD03 | 1612 - elo note"),
     ],
@@ -54,7 +54,23 @@ def test_remove_undoes_add() -> None:
 
 
 def test_split_ignores_lowercase_words() -> None:
-    assert split_set_codes("fire track | yes") == ([], "fire track | yes")
+    assert split_set_codes("fire track | yes") == ([], "", "fire track | yes")
+
+
+@pytest.mark.parametrize(
+    "original",
+    ["CD02 CD01 |\ntrack info", "BHD06 BHD04|tight", "BHD04 |", "plain\nmultiline"],
+)
+def test_round_trip_is_exact(original: str) -> None:
+    assert remove_set_code(add_set_code(original, "BHD03"), "BHD03") == original
+
+
+def test_absent_code_leaves_comment_untouched() -> None:
+    assert remove_set_code("CD02 CD01 |\ntrack info", "BHD03") == "CD02 CD01 |\ntrack info"
+
+
+def test_prefix_never_spans_lines() -> None:
+    assert split_set_codes("BHD03\n| x") == ([], "", "BHD03\n| x")
 
 
 @pytest.mark.parametrize(

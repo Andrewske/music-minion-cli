@@ -961,6 +961,11 @@ def _migrate_v84_set_rebuild(conn) -> None:
         return  # partial test schemas
     _add_column_if_missing(conn, "playlists", "set_code TEXT")
     _add_column_if_missing(conn, "playlists", "recorded_on TEXT")
+    # A code marks files as belonging to exactly one set.
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_playlists_set_code"
+        " ON playlists(set_code) WHERE set_code IS NOT NULL"
+    )
     if not _table_exists(conn, "emoji_metadata"):
         return
     rows = conn.execute(

@@ -9,6 +9,7 @@ Writes are atomic (copy -> edit temp -> os.replace); every other tag is kept.
 
 import os
 import shutil
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 
@@ -28,12 +29,22 @@ def _serato_comms(tags: ID3) -> list[COMM]:
     return [frame for frame in tags.getall("COMM") if frame.desc == ""]
 
 
+def _primary_comm(tags: ID3 | None) -> COMM | None:
+    """The comment we read and write: the English one Serato writes, else the first.
+
+    Frame order in a file isn't stable, so "first" alone would flip languages.
+    """
+    frames = _serato_comms(tags) if tags is not None else []
+    english = [frame for frame in frames if frame.lang == "eng"]
+    return (english or frames or [None])[0]
+
+
 def _read_id3(path: Path) -> str:
     try:
-        frames = _serato_comms(ID3(path))
+        frame = _primary_comm(ID3(path))
     except ID3NoHeaderError:
         return ""
-    return str(frames[0]) if frames else ""
+    return str(frame) if frame else ""
 
 
 def _read_mp4(path: Path) -> str:
@@ -43,16 +54,18 @@ def _read_mp4(path: Path) -> str:
 
 
 def _read_aiff(path: Path) -> str:
-    tags = AIFF(path).tags
-    frames = _serato_comms(tags) if tags is not None else []
-    return str(frames[0]) if frames else ""
+    frame = _primary_comm(AIFF(path).tags)
+    return str(frame) if frame else ""
 
 
 def _replace_comment(tags: ID3, notes: str) -> None:
-    for frame in _serato_comms(tags):
-        tags.delall(frame.HashKey)
+    """Swap the comment read_notes shows; comments in other languages are kept."""
+    primary = _primary_comm(tags)
+    lang = primary.lang if primary else "eng"
+    if primary:
+        tags.delall(primary.HashKey)
     if notes:
-        tags.add(COMM(encoding=3, lang="eng", desc="", text=[notes]))
+        tags.add(COMM(encoding=3, lang=lang, desc="", text=[notes]))
 
 
 def _write_id3(temp: Path, notes: str) -> None:
@@ -109,7 +122,8 @@ def write_notes(path: Path, notes: str) -> None:
     writer = _WRITERS.get(path.suffix.lower())
     if writer is None:
         raise ValueError(f"write_notes: unsupported audio format for {path}")
-    temp = path.with_name(path.name + ".tmp")
+    # Unique per write: two overlapping writes must never share a temp copy.
+    temp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         shutil.copy2(path, temp)
         writer(temp, notes)

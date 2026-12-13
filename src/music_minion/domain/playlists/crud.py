@@ -192,13 +192,17 @@ def update_playlist_set_metadata(
     Returns the updated playlist row, or None if the playlist doesn't exist.
 
     Raises:
-        ValueError: On an unknown field name.
-        sqlite3.IntegrityError: If recording_track_id names no track.
+        ValueError: On an unknown field name, or a set_code change on a set
+            that already has entries (their COMMENTs carry the old code).
+        sqlite3.IntegrityError: If recording_track_id names no track, or
+            set_code is already another playlist's.
     """
     unknown = set(fields) - set(SET_METADATA_FIELDS)
     if unknown:
         raise ValueError(f"Unknown playlist set metadata fields: {sorted(unknown)}")
     with get_db_connection() as conn:
+        if "set_code" in fields:
+            _guard_set_code_change(conn, playlist_id, fields["set_code"])
         if fields:
             assignments = ", ".join(f"{name} = ?" for name in fields)
             conn.execute(
@@ -208,6 +212,19 @@ def update_playlist_set_metadata(
             )
             conn.commit()
         return get_playlist_by_id(playlist_id, conn=conn)
+
+
+def _guard_set_code_change(conn: Connection, playlist_id: int, new_code: Any) -> None:
+    row = conn.execute(
+        "SELECT set_code, (SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id = ?)"
+        " AS entries FROM playlists WHERE id = ?",
+        (playlist_id, playlist_id),
+    ).fetchone()
+    if row and row["set_code"] and row["set_code"] != new_code and row["entries"]:
+        raise ValueError(
+            f"Playlist {playlist_id} has {row['entries']} entries tagged "
+            f"{row['set_code']}; remove them before changing the set code"
+        )
 
 
 def reorder_playlist_by_elo(playlist_id: int) -> bool:

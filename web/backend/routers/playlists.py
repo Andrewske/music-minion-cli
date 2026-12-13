@@ -307,9 +307,11 @@ def update_playlist(playlist_id: int, request: UpdatePlaylistRequest) -> dict:
     except sqlite3.IntegrityError as e:
         raise HTTPException(
             status_code=400,
-            detail=f"recording_track_id {fields.get('recording_track_id')} "
-            f"is not a track: {e}",
+            detail=f"Set metadata rejected (unknown recording_track_id or "
+            f"set_code already used by another playlist): {e}",
         )
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     if playlist is None:
         raise HTTPException(status_code=404, detail="Playlist not found")
     return playlist
@@ -636,6 +638,14 @@ def _require_manual_playlist(playlist_id: int) -> dict:
         raise HTTPException(
             status_code=400,
             detail=f"Playlist '{playlist['name']}' is smart; tracks can't be added by hand",
+        )
+    if playlist.get("set_code"):
+        # Set entries also carry the set emoji and COMMENT code; only the sets
+        # API keeps the three together.
+        raise HTTPException(
+            status_code=409,
+            detail=f"Playlist '{playlist['name']}' is set {playlist['set_code']};"
+            f" edit it from /sets/{playlist_id}/rebuild",
         )
     return playlist
 

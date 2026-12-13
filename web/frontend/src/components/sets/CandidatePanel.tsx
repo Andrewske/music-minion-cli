@@ -14,6 +14,8 @@ interface CandidatePanelProps {
   previewId: number | null;
   previewPlaying: boolean;
   searchRef: RefObject<HTMLInputElement | null>;
+  /** A set write is in flight; adds wait so they land in order. */
+  busy: boolean;
   onPreview: (trackId: number) => void;
   onTogglePreview: () => void;
   onBack: () => void;
@@ -52,12 +54,13 @@ interface RowProps {
   isPreviewing: boolean;
   previewPlaying: boolean;
   recordingMs: number;
+  busy: boolean;
   onPreview: (trackId: number) => void;
   onTogglePreview: () => void;
   onAdd: (trackId: number) => void;
 }
 
-function CandidateRow({ candidate, isPreviewing, previewPlaying, recordingMs, onPreview, onTogglePreview, onAdd }: RowProps): JSX.Element {
+function CandidateRow({ candidate, isPreviewing, previewPlaying, recordingMs, busy, onPreview, onTogglePreview, onAdd }: RowProps): JSX.Element {
   const playing = isPreviewing && previewPlaying;
   return (
     <li className={`flex items-center gap-2 px-2 py-1.5 rounded ${isPreviewing ? 'bg-obsidian-accent/10' : 'hover:bg-white/5'}`}>
@@ -71,8 +74,8 @@ function CandidateRow({ candidate, isPreviewing, previewPlaying, recordingMs, on
       <span className="text-xs text-white/40 font-sf-mono w-10 text-right">{candidate.bpm ? Math.round(candidate.bpm) : '–'}</span>
       <span className="text-xs text-white/40 w-24 truncate">{candidate.genre ?? ''}</span>
       <span className="text-xs text-white/40 w-16 text-right">{folderLabel(candidate.folder_month)}</span>
-      <button type="button" onClick={() => onAdd(candidate.id)}
-        className="flex items-center gap-1 px-2 py-1 text-xs border border-obsidian-accent/50 text-obsidian-accent rounded hover:bg-obsidian-accent hover:text-black transition-colors"
+      <button type="button" onClick={() => onAdd(candidate.id)} disabled={busy}
+        className="flex items-center gap-1 px-2 py-1 text-xs border border-obsidian-accent/50 text-obsidian-accent rounded hover:bg-obsidian-accent hover:text-black transition-colors disabled:opacity-40 disabled:pointer-events-none"
         title="Add to the set at the recording's current time">
         <Plus className="w-3 h-3" /> {formatMs(recordingMs)}
       </button>
@@ -97,7 +100,7 @@ export function CandidatePanel(props: CandidatePanelProps): JSX.Element {
       <ul className="space-y-0.5 overflow-y-auto max-h-[60vh]">
         {candidates.map((candidate) => (
           <CandidateRow key={candidate.id} candidate={candidate} isPreviewing={candidate.id === previewId}
-            previewPlaying={props.previewPlaying} recordingMs={props.recordingMs}
+            previewPlaying={props.previewPlaying} recordingMs={props.recordingMs} busy={props.busy}
             onPreview={props.onPreview} onTogglePreview={props.onTogglePreview} onAdd={props.onAdd} />
         ))}
       </ul>

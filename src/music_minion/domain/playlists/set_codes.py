@@ -8,38 +8,47 @@ import re
 from datetime import date
 
 SET_CODE_PATTERN = r"[A-Z]+\d{2}"
-_PREFIX_RE = re.compile(rf"^((?:{SET_CODE_PATTERN}\s+)*{SET_CODE_PATTERN})\s*\|\s?")
+# Codes, then the separator; spaces/tabs only, so a prefix never eats a newline.
+_PREFIX_RE = re.compile(
+    rf"^(?P<codes>(?:{SET_CODE_PATTERN}[ \t]+)*{SET_CODE_PATTERN})(?P<sep>[ \t]*\|[ ]?)"
+)
 _FOLDER_RE = re.compile(r"/EDM/(\d{4})/([A-Z][a-z]{2}) \d{2}/")
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")  # fmt: skip
 
 
-def split_set_codes(comment: str | None) -> tuple[list[str], str]:
-    """(codes, rest) for a comment; no prefix means no codes."""
+def split_set_codes(comment: str | None) -> tuple[list[str], str, str]:
+    """(codes, separator, rest) for a comment; no prefix means no codes."""
     text = comment or ""
     match = _PREFIX_RE.match(text)
     if not match:
-        return [], text
-    return match.group(1).split(), text[match.end() :]
+        return [], "", text
+    return match.group("codes").split(), match.group("sep"), text[match.end() :]
 
 
-def _join(codes: list[str], rest: str) -> str:
+def _join(codes: list[str], sep: str, rest: str) -> str:
+    """Rebuild a comment, reusing the original separator so round trips are exact."""
     if not codes:
         return rest
-    prefix = " ".join(sorted(set(codes)))
-    return f"{prefix} | {rest}" if rest else f"{prefix} |"
+    separator = sep or (" | " if rest else " |")
+    return f"{' '.join(codes)}{separator}{rest}"
 
 
 def add_set_code(comment: str | None, code: str) -> str:
-    """Comment with `code` in its prefix; the rest is untouched. Idempotent."""
-    codes, rest = split_set_codes(comment)
-    return _join([*codes, code], rest)
+    """Comment with `code` appended to its prefix; unchanged when already there."""
+    codes, sep, rest = split_set_codes(comment)
+    if code in codes:
+        return comment or ""
+    return _join([*codes, code], sep, rest)
 
 
 def remove_set_code(comment: str | None, code: str) -> str:
-    """Comment without `code`; the prefix goes when no codes remain."""
-    codes, rest = split_set_codes(comment)
-    return _join([c for c in codes if c != code], rest)
+    """Comment without `code`; unchanged when it isn't there. The prefix goes
+    when no codes remain."""
+    codes, sep, rest = split_set_codes(comment)
+    if code not in codes:
+        return comment or ""
+    return _join([c for c in codes if c != code], sep, rest)
 
 
 def folder_month(local_path: str | None) -> tuple[int, int] | None:

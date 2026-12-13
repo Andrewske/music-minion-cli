@@ -31,12 +31,14 @@ interface SetRebuildViewProps {
 /** Mounted once the set has loaded, so the audio hook always has a recording. */
 function SetRebuildView({ playlistId, detail, rebuild }: SetRebuildViewProps): JSX.Element {
   const { set, entries } = detail;
-  const durationMs = (set.recording_duration ?? 0) * 1000;
-  const { recordingRef, previewRef, ...audio } = useSetAudio(set.recording_track_id, durationMs, resumePositionMs(entries));
+  const { recordingRef, previewRef, ...audio } = useSetAudio(
+    set.recording_track_id, (set.recording_duration ?? 0) * 1000, resumePositionMs(entries),
+  );
   const [filters, setFilters] = useState<CandidateFilters>(EMPTY_FILTERS);
   const { candidates, isFetching } = useSetCandidates(playlistId, useDebounced(filters, SEARCH_DEBOUNCE_MS));
   const searchRef = useRef<HTMLInputElement | null>(null);
-  const nowMs = (): number => Math.round(audio.recordingMs);
+  const nowMs = audio.currentRecordingMs;
+  const durationMs = audio.recordingDurationMs;
 
   const handleAdd = async (trackId: number): Promise<void> => {
     const result = await rebuild.add({ trackId, positionMs: nowMs() });
@@ -69,10 +71,10 @@ function SetRebuildView({ playlistId, detail, rebuild }: SetRebuildViewProps): J
         <div className="grid grid-cols-1 lg:grid-cols-[3fr_2fr] gap-4 items-start">
           <CandidatePanel recordedOn={set.recorded_on} filters={filters} onFiltersChange={setFilters}
             candidates={candidates} isFetching={isFetching} recordingMs={audio.recordingMs}
-            previewId={audio.previewId} previewPlaying={audio.previewPlaying} searchRef={searchRef}
+            previewId={audio.previewId} previewPlaying={audio.previewPlaying} searchRef={searchRef} busy={rebuild.isSaving}
             onPreview={audio.preview} onTogglePreview={audio.togglePreview} onBack={audio.back}
             onAdd={(trackId) => void handleAdd(trackId).catch(() => undefined)} />
-          <SetTracklist entries={entries} recordingMs={audio.recordingMs} onSeek={audio.seekRecording}
+          <SetTracklist entries={entries} recordingMs={audio.recordingMs} busy={rebuild.isSaving} onSeek={audio.seekRecording}
             onRetime={(trackId) => rebuild.retime({ trackId, positionMs: nowMs() })} onRemove={rebuild.remove} />
         </div>
       </div>

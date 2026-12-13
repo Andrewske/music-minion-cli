@@ -56,7 +56,7 @@ def test_mp3_write_replaces_comment_and_keeps_other_frames(mp3: Path) -> None:
     assert len([f for f in after.getall("COMM") if f.desc == ""]) == 1
     assert str(after["COMM:iTunNORM:eng"]) == "0000"
     assert str(after["TIT2"]) == "Song" and str(after["TBPM"]) == "140"
-    assert not mp3.with_name("t.mp3.tmp").exists()
+    assert not list(mp3.parent.glob("*.tmp"))
 
 
 def test_mp3_empty_notes_delete_comment(mp3: Path) -> None:
@@ -115,3 +115,13 @@ def test_aiff_round_trip_keeps_other_frames(aiff: Path) -> None:
     assert str(AIFF(aiff).tags["TIT2"]) == "Song"
     track_notes.write_notes(aiff, "")
     assert track_notes.read_notes(aiff) == ""
+
+
+def test_mp3_write_keeps_other_language_comments(mp3: Path) -> None:
+    tags = ID3(mp3)
+    tags.add(COMM(encoding=3, lang="fra", desc="", text=["description française"]))
+    tags.save(mp3, v2_version=3)
+    track_notes.write_notes(mp3, "BHD03 | SoundCloud description")
+    after = ID3(mp3)
+    assert str(after["COMM::eng"]) == "BHD03 | SoundCloud description"
+    assert str(after["COMM::fra"]) == "description française"

@@ -104,42 +104,65 @@ def save_artwork_emoji(code: str, title: str, artwork_url: str | None) -> str | 
     return emoji_id
 
 
-def existing_playlist(code: str, rec_id: int) -> dict[str, Any] | None:
+def existing_playlist(code: str, rec: dict[str, Any]) -> dict[str, Any] | None:
+    """The set's playlist, matched by code, recording or name (a run that died
+    right after creating it). Several different matches is a conflict to fix by hand."""
     with get_db_connection() as conn:
-        row = conn.execute(
-            "SELECT id, name, emoji_id FROM playlists"
-            " WHERE set_code = ? OR recording_track_id = ?",
-            (code, rec_id),
-        ).fetchone()
-    return dict(row) if row else None
+        rows = conn.execute(
+            "SELECT id, name, emoji_id, recorded_on, soundcloud_url FROM playlists"
+            " WHERE set_code = ? OR recording_track_id = ?"
+            " OR (name = ? AND library = 'local')",
+            (code, rec["id"], rec["title"]),
+        ).fetchall()
+    if len({r["id"] for r in rows}) > 1:
+        raise SystemExit(f"{code}: conflicting playlists {[dict(r) for r in rows]}")
+    return dict(rows[0]) if rows else None
+
+
+def create_set_playlist(code: str, rec: dict[str, Any]) -> dict[str, Any]:
+    """A local playlist (never a remote SoundCloud one) that is identifiable at once."""
+    playlist_id = create_playlist(rec["title"], "manual", library="local")
+    update_playlist_set_metadata(
+        playlist_id, {"set_code": code, "recording_track_id": rec["id"]}
+    )
+    return {
+        "id": playlist_id,
+        "emoji_id": None,
+        "recorded_on": None,
+        "soundcloud_url": None,
+    }
+
+
+def missing_fields(
+    playlist: dict[str, Any], code: str, sc: dict[str, Any]
+) -> dict[str, Any]:
+    """Only fill what's empty: a hand-corrected recorded_on (BHD01) must survive reruns."""
+    fields: dict[str, Any] = {"set_code": code}
+    if not playlist["recorded_on"]:
+        fields["recorded_on"] = upload_date(sc)
+    if not playlist["soundcloud_url"]:
+        fields["soundcloud_url"] = permalink(sc)
+    return fields
 
 
 def setup_set(code: str, rec_id: int, token: str, apply: bool) -> None:
     rec = recording(rec_id)
     sc = sc_get(f"/tracks/{sc_id_from_path(rec['local_path'])}", token)
-    playlist = existing_playlist(code, rec_id)
+    playlist = existing_playlist(code, rec)
     print(
         f"{code}: '{rec['title']}' recorded {upload_date(sc)} {permalink(sc)}"
         f" -> {'playlist ' + str(playlist['id']) if playlist else 'new playlist'}"
     )
     if not apply:
         return
-    playlist_id = (
-        playlist["id"] if playlist else create_playlist(rec["title"], "manual")
-    )
-    emoji_id = (playlist or {}).get("emoji_id") or save_artwork_emoji(
+    playlist = playlist or create_set_playlist(code, rec)
+    fields = {**missing_fields(playlist, code, sc), "recording_track_id": rec_id}
+    emoji_id = playlist["emoji_id"] or save_artwork_emoji(
         code, rec["title"], sc.get("artwork_url")
     )
-    fields = {
-        "set_code": code,
-        "recording_track_id": rec_id,
-        "soundcloud_url": permalink(sc),
-        "recorded_on": upload_date(sc),
-        "emoji_id": emoji_id,
-    }
-    update_playlist_set_metadata(playlist_id, fields)
+    update_playlist_set_metadata(playlist["id"], {**fields, "emoji_id": emoji_id})
     with get_db_connection() as conn:
-        ensure_set_emoji(conn, rec_id, emoji_id, playlist_id)
+        ensure_set_emoji(conn, rec_id, emoji_id, playlist["id"])
         conn.commit()
 
 
