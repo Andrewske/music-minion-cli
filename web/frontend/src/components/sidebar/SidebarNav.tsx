@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Link, useRouterState } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
-import { House, Clock, Trophy, ListMusic, Layers, Settings, ChevronDown, Users, Rss, Lightbulb, Tags, GalleryVerticalEnd } from 'lucide-react';
+import { House, Clock, Trophy, ListMusic, Layers, Settings, ChevronDown, Users, Rss, Lightbulb, Tags, GalleryVerticalEnd, Disc3 } from 'lucide-react';
 import { getPendingCleanupCount } from '../../api/cleanup';
 import { CLEANUP_COUNT_KEY } from '../cleanup/cleanupView';
 
@@ -24,6 +24,7 @@ const navItems: NavItem[] = [
   { href: '/comparison', label: 'Comparison', icon: Trophy },
   { href: '/playlist-builder', label: 'Playlist Builder', icon: ListMusic },
   { href: '/playlist-organizer', label: 'Playlist Organizer', icon: Layers },
+  { href: '/sets', label: 'Sets', icon: Disc3 },
   { href: '/settings', label: 'Settings', icon: Settings },
 ];
 

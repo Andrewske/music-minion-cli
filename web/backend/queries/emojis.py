@@ -54,6 +54,9 @@ def get_emoji_default_name(emoji_unicode: str) -> str:
         return emoji_unicode
 
 
+PROTECTED_EMOJI_SOURCES = ("bucket", "playlist", "set")
+
+
 def add_emoji_to_track_mutation(
     track_id: int,
     emoji_id: str,
@@ -134,67 +137,48 @@ def remove_emoji_from_track_mutation(
     Returns:
         Dict with success status and metadata:
         - success: bool - whether removal occurred
-        - protected: bool - whether emoji was protected (bucket/playlist)
+        - protected: bool - whether emoji was protected (bucket/playlist/set)
         - source_type: str | None - source type of removed emoji
         - source_id: str | None - source id of removed emoji
     """
-    # Check if emoji is protected (bucket or playlist source)
-    cursor = db_conn.execute(
-        """
-        SELECT id, source_type, source_id
-        FROM track_emojis
-        WHERE track_id = ? AND emoji_id = ?
-        """,
+    rows = db_conn.execute(
+        "SELECT id, source_type, source_id FROM track_emojis"
+        " WHERE track_id = ? AND emoji_id = ?",
         (track_id, emoji_id),
-    )
-    row = cursor.fetchone()
-
-    if not row:
-        return {
-            "success": False,
-            "protected": False,
-            "source_type": None,
-            "source_id": None,
-        }
-
-    source_type = row["source_type"]
-    found_source_id = row["source_id"]
-
-    # Protected emojis cannot be deleted directly
-    if source_type in ("bucket", "playlist") and not force:
-        return {
-            "success": False,
-            "protected": True,
-            "source_type": source_type,
-            "source_id": found_source_id,
-        }
-
-    # Perform deletion
+    ).fetchall()
     if source_id:
-        # Targeted removal by source_id
-        db_conn.execute(
-            "DELETE FROM track_emojis WHERE track_id = ? AND emoji_id = ? AND source_id = ?",
-            (track_id, emoji_id, source_id),
-        )
-    else:
-        # Remove all instances of this emoji for the track
-        db_conn.execute(
-            "DELETE FROM track_emojis WHERE track_id = ? AND emoji_id = ?",
-            (track_id, emoji_id),
-        )
+        rows = [r for r in rows if r["source_id"] == source_id]
+    if not rows:
+        return _removal_result(False, False, None)
 
+    # Protected rows (a set entry, bucket or playlist owns them) stay unless forced;
+    # a manual copy of the same emoji can still go.
+    removable = (
+        rows
+        if force
+        else [r for r in rows if r["source_type"] not in PROTECTED_EMOJI_SOURCES]
+    )
+    if not removable:
+        return _removal_result(False, True, rows[0])
+    db_conn.executemany(
+        "DELETE FROM track_emojis WHERE id = ?", [(r["id"],) for r in removable]
+    )
+    return _removal_result(True, False, removable[0])
+
+
+def _removal_result(success: bool, protected: bool, row: Any) -> dict[str, Any]:
     return {
-        "success": True,
-        "protected": False,
-        "source_type": source_type,
-        "source_id": found_source_id,
+        "success": success,
+        "protected": protected,
+        "source_type": row["source_type"] if row else None,
+        "source_id": row["source_id"] if row else None,
     }
 
 
 def get_track_emojis_ordered(track_id: int, db_conn) -> list[dict[str, Any]]:
     """Get emojis for track ordered by source priority.
 
-    Priority: playlist → bucket → manual (most authoritative first)
+    Priority: set → playlist → bucket → manual (most authoritative first)
 
     Args:
         track_id: Track database ID
@@ -210,6 +194,7 @@ def get_track_emojis_ordered(track_id: int, db_conn) -> list[dict[str, Any]]:
         WHERE track_id = ?
         ORDER BY
             CASE source_type
+                WHEN 'set' THEN 0
                 WHEN 'playlist' THEN 1
                 WHEN 'bucket' THEN 2
                 WHEN 'manual' THEN 3

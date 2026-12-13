@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from mutagen.aiff import AIFF
 from mutagen.id3 import COMM, ID3, TBPM, TIT2
 from mutagen.mp4 import MP4, MP4FreeForm
 
@@ -55,7 +56,7 @@ def test_mp3_write_replaces_comment_and_keeps_other_frames(mp3: Path) -> None:
     assert len([f for f in after.getall("COMM") if f.desc == ""]) == 1
     assert str(after["COMM:iTunNORM:eng"]) == "0000"
     assert str(after["TIT2"]) == "Song" and str(after["TBPM"]) == "140"
-    assert not mp3.with_name("t.mp3.tmp").exists()
+    assert not list(mp3.parent.glob("*.tmp"))
 
 
 def test_mp3_empty_notes_delete_comment(mp3: Path) -> None:
@@ -87,3 +88,40 @@ def test_unsupported_format(tmp_path: Path) -> None:
     assert not track_notes.supports_notes(path)
     with pytest.raises(ValueError, match="unsupported"):
         track_notes.read_notes(path)
+
+
+@pytest.fixture
+def aiff(tmp_path: Path) -> Path:
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not installed; needed to build an aiff fixture")
+    path = tmp_path / "t.aiff"
+    subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono",
+         "-t", "0.1", "-map_metadata", "-1", str(path)],
+        check=True,
+    )  # fmt: skip
+    return path
+
+
+def test_aiff_round_trip_keeps_other_frames(aiff: Path) -> None:
+    assert track_notes.supports_notes(aiff)
+    assert track_notes.read_notes(aiff) == ""
+    audio = AIFF(aiff)
+    audio.add_tags()
+    audio.tags.add(TIT2(encoding=3, text=["Song"]))
+    audio.save()
+    track_notes.write_notes(aiff, "BHD03 | note")
+    assert track_notes.read_notes(aiff) == "BHD03 | note"
+    assert str(AIFF(aiff).tags["TIT2"]) == "Song"
+    track_notes.write_notes(aiff, "")
+    assert track_notes.read_notes(aiff) == ""
+
+
+def test_mp3_write_keeps_other_language_comments(mp3: Path) -> None:
+    tags = ID3(mp3)
+    tags.add(COMM(encoding=3, lang="fra", desc="", text=["description française"]))
+    tags.save(mp3, v2_version=3)
+    track_notes.write_notes(mp3, "BHD03 | SoundCloud description")
+    after = ID3(mp3)
+    assert str(after["COMM::eng"]) == "BHD03 | SoundCloud description"
+    assert str(after["COMM::fra"]) == "description française"

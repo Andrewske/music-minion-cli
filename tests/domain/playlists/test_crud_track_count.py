@@ -43,7 +43,8 @@ def test_db():
                 discovery_source TEXT,
                 soundcloud_url TEXT,
                 recording_track_id INTEGER,
-                emoji_id TEXT
+                emoji_id TEXT,
+                set_code TEXT
             )
             """
         )

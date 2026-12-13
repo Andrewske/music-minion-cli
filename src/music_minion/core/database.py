@@ -3,6 +3,7 @@ SQLite database operations for Music Minion CLI
 """
 
 import os
+import re
 import sqlite3
 import unicodedata
 from collections.abc import Iterable, Sequence
@@ -19,7 +20,7 @@ from ..domain.library.models import Track
 
 
 # Database schema version for migrations
-SCHEMA_VERSION = 83  # open radio_history rows carry no end_reason (column DEFAULT was 'skip')
+SCHEMA_VERSION = 84  # set rebuild: playlist_tracks.position_ms, playlists.set_code/recorded_on
 
 
 # Initial top 50 curated emojis for music reactions
@@ -946,6 +947,39 @@ def _migrate_v83_open_history_end_reason(conn) -> None:
         "UPDATE radio_history SET end_reason = NULL"
         " WHERE ended_at IS NULL AND imported = 0 AND end_reason = 'skip'"
     )
+
+
+def _migrate_v84_set_rebuild(conn) -> None:
+    """Set tracklist rebuild (#127): entry times, set code and recording date.
+
+    set_code was only ever the first word of the set emoji's default_name
+    ("BHD09 BassHeadsDelight Vol 9 ..."); backfill it from there.
+    """
+    if _table_exists(conn, "playlist_tracks"):
+        _add_column_if_missing(conn, "playlist_tracks", "position_ms INTEGER")
+    if not _table_exists(conn, "playlists"):
+        return  # partial test schemas
+    _add_column_if_missing(conn, "playlists", "set_code TEXT")
+    _add_column_if_missing(conn, "playlists", "recorded_on TEXT")
+    # A code marks files as belonging to exactly one set.
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_playlists_set_code"
+        " ON playlists(set_code) WHERE set_code IS NOT NULL"
+    )
+    if not _table_exists(conn, "emoji_metadata"):
+        return
+    rows = conn.execute(
+        "SELECT p.id, e.default_name FROM playlists p"
+        " JOIN emoji_metadata e ON e.emoji_id = p.emoji_id"
+        " WHERE p.set_code IS NULL"
+    ).fetchall()
+    for playlist_id, default_name in rows:
+        match = re.match(r"([A-Z]+\d{2})\b", default_name or "")
+        if match:
+            conn.execute(
+                "UPDATE playlists SET set_code = ? WHERE id = ?",
+                (match.group(1), playlist_id),
+            )
 
 
 def _migrate_v64_track_predictions(conn) -> None:
@@ -4022,6 +4056,14 @@ def migrate_database(conn, current_version: int) -> None:
         conn.execute("RELEASE SAVEPOINT migrate_v83")
         conn.commit()
         logger.info("  ✓ Migration to v83 complete: open plays have no end_reason")
+
+    if current_version < 84:
+        logger.info("Running migration to v84: set rebuild columns...")
+        conn.execute("SAVEPOINT migrate_v84")
+        _migrate_v84_set_rebuild(conn)
+        conn.execute("RELEASE SAVEPOINT migrate_v84")
+        conn.commit()
+        logger.info("  ✓ Migration to v84 complete: position_ms, set_code, recorded_on")
 
 
 def ensure_schema_not_newer(conn: sqlite3.Connection, db_path: Path) -> None:

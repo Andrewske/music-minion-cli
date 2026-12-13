@@ -1,6 +1,7 @@
 import math
+from datetime import date
 
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.alias_generators import to_camel
 from typing import Optional, Literal
 
@@ -257,6 +258,8 @@ class UpdatePlaylistRequest(BaseModel):
     soundcloud_url: str | None = None
     recording_track_id: int | None = None
     emoji_id: str | None = None
+    set_code: str | None = Field(default=None, pattern=r"^[A-Z]+\d{2}$")
+    recorded_on: date | None = None
 
 
 # Player schemas

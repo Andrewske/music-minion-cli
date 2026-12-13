@@ -50,6 +50,7 @@ export interface Playlist {
   soundcloud_url?: string | null;
   recording_track_id?: number | null;
   emoji_id?: string | null;
+  set_code?: string | null;
 }
 
 export interface ComparisonPair {
