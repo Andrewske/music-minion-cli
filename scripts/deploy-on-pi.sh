@@ -1,6 +1,7 @@
 #!/bin/bash
 # Runs ON the pi: build music-minion:<sha> from an exported source tree,
 # snapshot the DB, swap :current, and roll back if /health doesn't come up.
+# On success, prune old <sha> images so only :current and :previous remain.
 #
 # Usage: deploy-on-pi.sh <source-dir> <sha>
 # Callers: scripts/deploy-to-pi.sh (manual, from a laptop) and
@@ -72,6 +73,18 @@ deploy() {
     return 1
 }
 
+# Each deploy leaves a ~1.5GB music-minion:<sha> image behind. Once the new
+# image is healthy, keep only :current and :previous (the rollback target)
+# and trim the build cache. Best effort: a failed prune never fails a deploy.
+prune_old_images() {
+    echo "==> Pruning old music-minion images and build cache"
+    docker images --format '{{.Repository}}:{{.Tag}}' \
+        | grep -E '^music-minion:[0-9a-f]{7}$' \
+        | xargs -r docker rmi >/dev/null || true
+    docker builder prune -f --keep-storage 5GB >/dev/null || true
+}
+
 build_image
 snapshot_db
 deploy
+prune_old_images
