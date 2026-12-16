@@ -599,6 +599,34 @@ def rank_and_export_endpoint(playlist_id: int) -> dict:
     return result
 
 
+@router.get("/playlists/share-targets")
+def share_targets_endpoint() -> dict:
+    """Playlist ids that have a 'share' button (configured under [share])."""
+    from music_minion.core.config import load_config
+    from music_minion.domain.playlists.share_export import share_targets
+
+    cfg = load_config()
+    return {"playlist_ids": share_targets(cfg), "label": cfg.share.label}
+
+
+# Sync (not async) so file copies run in the threadpool
+@router.post("/playlists/{playlist_id}/share-export")
+def share_export_endpoint(playlist_id: int) -> dict:
+    """Copy new audio into the shared folder and rewrite its M3U8s."""
+    from music_minion.core.config import load_config
+    from music_minion.domain.playlists.share_export import export_share
+
+    try:
+        return export_share(playlist_id, load_config())
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except (ValueError, OSError) as e:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Share export of playlist {playlist_id} failed: {e}",
+        )
+
+
 @router.delete("/playlists/{playlist_id}")
 async def delete_playlist_endpoint(playlist_id: int):
     """Delete a playlist and all associated data."""

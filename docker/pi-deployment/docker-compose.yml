@@ -11,6 +11,8 @@ services:
     volumes:
       - /home/kevin/Music:/home/kevin/Music  # Music library (Syncthing)
       - /home/kevin/.local/share/music-minion:/home/kevin/.local/share/music-minion  # DB, tokens, waveforms
+      # Syncthing folder shared with Bre; [share] in config.toml points here
+      - /home/kevin/storage/mine/music/playlists:/home/kevin/storage/mine/music/playlists
       - ./config.toml:/app/config.toml:ro
     environment:
       - ALLOWED_ORIGINS=https://music.piserver:8443

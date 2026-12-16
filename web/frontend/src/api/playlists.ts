@@ -5,5 +5,6 @@ export {
   deletePlaylist, skipSmartPlaylistTrack, unskipSmartPlaylistTrack,
   getSmartPlaylistSkippedTracks, getSmartPlaylistTracks, getPlaylistsByLibrary,
   getTrackPlaylists, addTrackToPlaylist, removeTrackFromPlaylist, rankAndExportPlaylist,
+  getShareTargets, shareExportPlaylist,
 } from '@music-minion/shared';
-export type { TrackPlaylistRef, RankAndExportResult } from '@music-minion/shared';
+export type { TrackPlaylistRef, RankAndExportResult, ShareExportResult, ShareTargets } from '@music-minion/shared';

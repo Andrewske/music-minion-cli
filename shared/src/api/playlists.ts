@@ -203,3 +203,28 @@ export interface RankAndExportResult {
 export async function rankAndExportPlaylist(playlistId: number): Promise<RankAndExportResult> {
   return getDefaultApiClient().post<RankAndExportResult>(`/playlists/${playlistId}/rank-and-export`);
 }
+
+export interface ShareExportResult {
+  playlist_id: number;
+  folder: string;
+  playlists: { name: string; path: string; tracks: number }[];
+  copied: number;
+  missing: string[];
+  orphans: string[];
+  skipped: string[];
+}
+
+export interface ShareTargets {
+  playlist_ids: number[];
+  label: string;
+}
+
+/** Playlist ids configured for sharing (config.toml [share]), plus the button label. */
+export async function getShareTargets(): Promise<ShareTargets> {
+  return getDefaultApiClient().request<ShareTargets>('/playlists/share-targets');
+}
+
+/** Copy new audio into the shared folder and rewrite the playlist + its bucket-linked playlists as M3U8s. */
+export async function shareExportPlaylist(playlistId: number): Promise<ShareExportResult> {
+  return getDefaultApiClient().post<ShareExportResult>(`/playlists/${playlistId}/share-export`);
+}

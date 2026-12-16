@@ -146,6 +146,11 @@ Logs are captured to `music-minion-{uvicorn,vite}.log` in the project root for e
 - Reference: `docs/reference/syncthing-setup.md`
 - **Auto-cleanup**: `sync local` automatically deletes `.sync-conflict-*` tracks and removes orphaned records
 
+**Shared folder export** (organizer "Share" button):
+- `[share]` in the pi's `config.toml` lists `playlist_ids` + `folder` (mounted into the container) + button `label`
+- Writes `<folder>/<source>/` audio (copied once, matched by filename stem) plus an M3U8 for the source and each bucket-linked playlist; never deletes audio
+- Code: `domain/playlists/share_export.py`, `POST /api/playlists/{id}/share-export`, `components/organizer/ShareExportButton.tsx`
+
 **File Move Detection** (automatic during `sync local`):
 - Detects moved files via filename + filesize matching
 - Relocates tracks preserving ratings/tags/ELO/playlist memberships
