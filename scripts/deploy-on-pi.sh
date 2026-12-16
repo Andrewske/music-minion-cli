@@ -16,6 +16,7 @@ DEPLOY_DIR=/home/kevin/music-minion-deploy
 LIVE_DB=/home/kevin/.local/share/music-minion/music_minion.db
 BACKUP_DIR=/home/kevin/backups/music-minion
 HEALTH_TIMEOUT_S=120
+KEEP_SNAPSHOTS=10
 
 build_image() {
     echo "==> Building music-minion:$TAG"
@@ -84,7 +85,17 @@ prune_old_images() {
     docker builder prune -f --keep-storage 5GB >/dev/null || true
 }
 
+# Each deploy also leaves a ~250MB pi-predeploy-*.db snapshot. Keep the
+# newest $KEEP_SNAPSHOTS; hand-made snapshots (other names) are never touched.
+prune_old_snapshots() {
+    echo "==> Keeping the newest $KEEP_SNAPSHOTS pre-deploy DB snapshots"
+    ls -1t "$BACKUP_DIR"/pi-predeploy-*.db 2>/dev/null \
+        | tail -n +$((KEEP_SNAPSHOTS + 1)) \
+        | xargs -r rm -f || true
+}
+
 build_image
 snapshot_db
 deploy
 prune_old_images
+prune_old_snapshots
