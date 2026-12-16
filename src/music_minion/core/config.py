@@ -223,6 +223,15 @@ class WebConfig:
 
 
 @dataclass
+class ShareConfig:
+    """Playlists exported (with their audio) into a Syncthing-shared folder."""
+
+    folder: str = ""  # Shared folder root; empty disables sharing
+    playlist_ids: list[int] = field(default_factory=list)
+    label: str = "Share"  # Button text in the playlist organizer
+
+
+@dataclass
 class HotkeysConfig:
     """Configuration for hotkey shortcuts."""
 
@@ -249,6 +258,7 @@ class Config:
     notifications: NotificationsConfig = field(default_factory=NotificationsConfig)
     web: WebConfig = field(default_factory=WebConfig)
     hotkeys: HotkeysConfig = field(default_factory=HotkeysConfig)
+    share: ShareConfig = field(default_factory=ShareConfig)
 
 
 def get_config_dir() -> Path:
@@ -652,6 +662,15 @@ def load_config() -> Config:
                 windows_music_root=syncthing_data.get(
                     "windows_music_root", config.syncthing.windows_music_root
                 ),
+            )
+
+        if "share" in toml_data:
+            share_data = toml_data["share"]
+            folder = share_data.get("folder", "")
+            config.share = ShareConfig(
+                folder=str(Path(folder).expanduser()) if folder else "",
+                playlist_ids=[int(i) for i in share_data.get("playlist_ids", [])],
+                label=share_data.get("label", config.share.label),
             )
 
         if "logging" in toml_data:

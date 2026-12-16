@@ -21,8 +21,9 @@ export {
   deletePlaylist, skipSmartPlaylistTrack, unskipSmartPlaylistTrack,
   getSmartPlaylistSkippedTracks, getSmartPlaylistTracks, getPlaylistsByLibrary, getAllPlaylists,
   getTrackPlaylists, addTrackToPlaylist, removeTrackFromPlaylist, rankAndExportPlaylist,
+  getShareTargets, shareExportPlaylist,
 } from './api/playlists';
-export type { TrackPlaylistRef, RankAndExportResult } from './api/playlists';
+export type { TrackPlaylistRef, RankAndExportResult, ShareExportResult, ShareTargets } from './api/playlists';
 export {
   getStreamUrl, getWaveformData, checkStreamAvailable,
   refreshWaveform, purgeSoundcloudWaveforms, getFolders, lookupTracks, formatTrackLabel,

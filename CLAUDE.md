@@ -112,6 +112,7 @@ except Exception:
 - Dev against real data: `scripts/pull-db-snapshot.sh`, then `MUSIC_MINION_DB_PATH=<snapshot> uv run music-minion --web`
 - One-off tools on the live DB: `scripts/on-pi.sh music-minion <cmd>` or `scripts/on-pi.sh scripts/<x>.py`
 - SC likes reconcile (drops likes undone on SoundCloud; runs nightly in the feed worker): `scripts/on-pi.sh music-minion sc-likes-reconcile` (dry run) `[--apply] [--force]`
+- Share export (Bre's Syncthing folder; same as the organizer Share button): `scripts/on-pi.sh music-minion share` (all `[share]` playlists) or `share "Still With You"` / `share 383`
 - Lint: `uv run ruff check src` / `uv run ruff format src`
 
 **Web Development Workflow**:
@@ -145,6 +146,11 @@ Logs are captured to `music-minion-{uvicorn,vite}.log` in the project root for e
 - Settings: Send & Receive, Simple versioning (5-10), Watch enabled
 - Reference: `docs/reference/syncthing-setup.md`
 - **Auto-cleanup**: `sync local` automatically deletes `.sync-conflict-*` tracks and removes orphaned records
+
+**Shared folder export** (organizer "Share" button):
+- `[share]` in the pi's `config.toml` lists `playlist_ids` + `folder` (mounted into the container) + button `label`
+- Writes `<folder>/<source>/` audio (copied once, matched by filename stem) plus an M3U8 for the source and each bucket-linked playlist; never deletes audio
+- Code: `domain/playlists/share_export.py`, `POST /api/playlists/{id}/share-export`, `components/organizer/ShareExportButton.tsx`
 
 **File Move Detection** (automatic during `sync local`):
 - Detects moved files via filename + filesize matching

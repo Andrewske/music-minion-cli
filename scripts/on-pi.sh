@@ -14,7 +14,12 @@ if [[ "$1" == *.py ]]; then
     ssh piserver docker exec -i "$CONTAINER" /app/.venv/bin/python - "$@" < "$script"
 elif [ "$1" = "music-minion" ]; then
     shift
-    ssh -t piserver docker exec -it "$CONTAINER" /app/.venv/bin/music-minion "$@"
+    # TTY only when we have one, so agents and pipes can run commands too
+    if [ -t 0 ]; then
+        ssh -t piserver docker exec -it "$CONTAINER" /app/.venv/bin/music-minion "$@"
+    else
+        ssh piserver docker exec -i "$CONTAINER" /app/.venv/bin/music-minion "$@"
+    fi
 else
     echo "error: expected 'music-minion ...' or a .py script, got '$1'" >&2
     exit 1

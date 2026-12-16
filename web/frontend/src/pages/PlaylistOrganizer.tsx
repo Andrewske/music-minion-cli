@@ -28,6 +28,7 @@ import { UnassignedTrackTable } from '../components/organizer/UnassignedTrackTab
 import { TrackRow } from '../components/organizer/TrackRow';
 import { BucketList } from '../components/organizer/BucketList';
 import { SessionSwitcher } from '../components/organizer/SessionSwitcher';
+import { ShareExportButton } from '../components/organizer/ShareExportButton';
 import { PullLinkedPrompt } from '../components/organizer/PullLinkedPrompt';
 import type { PullPrompt } from '../components/organizer/PullLinkedPrompt';
 import { followSessionWithPlayback } from '../components/organizer/playbackRebind';
@@ -675,6 +676,7 @@ export function PlaylistOrganizer({
             </div>
 
             <div className="flex items-center gap-2">
+              <ShareExportButton playlistId={playlistId} />
               {discoverySource && (
                 <button
                   type="button"
