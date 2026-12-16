@@ -166,3 +166,89 @@ def test_cli_share_unknown_name_fails(
     monkeypatch.setattr("music_minion.core.config.load_config", lambda: library["cfg"])
     assert cli.run_share("Nope") == 1
     assert "No playlist named" in capsys.readouterr().out
+
+
+# --- Review hardening: escapes, collisions, partial copies, concurrency ---
+
+
+def _rename(playlist_id: int, name: str, library: str = "local") -> None:
+    with get_db_connection() as conn:
+        conn.execute(
+            "UPDATE playlists SET name = ?, library = ? WHERE id = ?",
+            (name, library, playlist_id),
+        )
+        conn.commit()
+
+
+def _child_id(name: str) -> int:
+    with get_db_connection() as conn:
+        return conn.execute(
+            "SELECT id FROM playlists WHERE name = ?", (name,)
+        ).fetchone()[0]
+
+
+def test_safe_name_strips_separators_and_dots() -> None:
+    from music_minion.domain.playlists.share_export import safe_name
+
+    assert safe_name("../victim") == "-victim"
+    assert safe_name("Genre/Chill") == "Genre-Chill"
+    with pytest.raises(ValueError):
+        safe_name("..")
+
+
+def test_playlist_name_cannot_escape_share_folder(library: dict) -> None:
+    _rename(_child_id("Hard"), "../victim")
+    export_share(library["src"], library["cfg"])
+    assert not (library["share"].parent / "victim.m3u8").exists()
+    assert (library["share"] / "-victim.m3u8").exists()
+
+
+def test_same_stem_tracks_get_distinct_files(library: dict, tmp_path: Path) -> None:
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    (other / "warm.mp3").write_bytes(b"different audio")
+    with get_db_connection() as conn:
+        tid = _track(conn, other / "warm.mp3")
+        conn.execute(
+            "INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES (?, ?, 99)",
+            (library["src"], tid),
+        )
+        conn.commit()
+    export_share(library["src"], library["cfg"])
+    audio = library["share"] / "Ours"
+    assert (audio / "warm [lib].mp3").read_bytes() == b"audio"
+    assert (audio / "warm [elsewhere].mp3").read_bytes() == b"different audio"
+
+
+def test_failed_copy_leaves_nothing_behind(
+    library: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def half_copy(src: str, dst: Path) -> None:
+        Path(dst).write_bytes(b"trunc")
+        raise OSError("disk full")
+
+    monkeypatch.setattr("shutil.copy2", half_copy)
+    with pytest.raises(OSError, match="disk full"):
+        export_share(library["src"], library["cfg"])
+    assert sorted(f.name for f in (library["share"] / "Ours").iterdir()) == [
+        "gone.mp3",
+        "soft.opus",
+    ]
+
+
+def test_colliding_playlist_names_rejected_before_writing(library: dict) -> None:
+    _rename(_child_id("Hard"), "Ours", library="soundcloud")
+    with pytest.raises(ValueError, match="collide"):
+        export_share(library["src"], library["cfg"])
+    assert not (library["share"] / "Ours.m3u8").exists()
+
+
+def test_concurrent_exports_both_succeed(library: dict) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(4) as pool:
+        results = list(
+            pool.map(lambda _: export_share(library["src"], library["cfg"]), range(4))
+        )
+    assert sum(r["copied"] for r in results) == 3
+    assert not list(library["share"].rglob(".syncthing.*"))

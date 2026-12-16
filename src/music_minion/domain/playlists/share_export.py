@@ -15,9 +15,16 @@ Files already in the audio directory are matched by filename stem, so an older
 Audio no longer in any playlist is reported, never deleted.
 """
 
+import fcntl
+import hashlib
 import os
 import shutil
 import sqlite3
+import tempfile
+import uuid
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -110,52 +117,132 @@ def build_m3u8(name: str, audio_dir: str, filenames: list[str]) -> str:
     return "\n".join(lines + [f"{audio_dir}/{f}" for f in filenames]) + "\n"
 
 
-def _write_atomic(path: Path, text: str) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+def safe_name(name: str) -> str:
+    """A playlist name usable as one path component (no separators, no '..').
+
+    Raises:
+        ValueError: Nothing usable left after cleaning
+    """
+    cleaned = "".join("-" if c in "/\\:" or ord(c) < 32 else c for c in name)
+    cleaned = cleaned.strip(" .")
+    if not cleaned:
+        raise ValueError(f"Playlist name {name!r} can't be used as a file name")
+    return cleaned
+
+
+def _inside(root: Path, path: Path) -> Path:
+    """path, after checking it resolves inside root."""
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise ValueError(f"{path} would land outside the shared folder {root}")
+    return path
+
+
+def _temp_for(path: Path) -> Path:
+    # Syncthing never syncs .syncthing.*.tmp, so half-written files stay local
+    return path.with_name(f".syncthing.{path.name}.{uuid.uuid4().hex}.tmp")
+
+
+def _publish(path: Path, write: Callable[[Path], object]) -> None:
+    """Write via a unique temp file, then atomically move it into place."""
+    tmp = _temp_for(path)
+    try:
+        write(tmp)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def dest_names(paths: list[str]) -> dict[str, str]:
+    """Filename in the shared audio dir for each library path.
+
+    Plain basenames, except tracks sharing a stem get their parent folder
+    appended, so two different 'song.mp3's never collapse into one file.
+
+    Raises:
+        ValueError: Collision that the parent folder can't break
+    """
+    by_stem: dict[str, list[str]] = {}
+    for p in dict.fromkeys(paths):
+        by_stem.setdefault(_stem(p), []).append(p)
+    names = {
+        p: Path(p).name if len(group) == 1 else _qualified(p)
+        for group in by_stem.values()
+        for p in group
+    }
+    _reject_duplicates(names.values(), "audio files")
+    return names
+
+
+def _qualified(path: str) -> str:
+    p = Path(path)
+    return f"{p.stem} [{safe_name(p.parent.name or 'root')}]{p.suffix}"
+
+
+def _reject_duplicates(names: Iterable[str], what: str) -> None:
+    counts = Counter(_stem(n) for n in names)
+    dupes = sorted(n for n, c in counts.items() if c > 1)
+    if dupes:
+        raise ValueError(f"Shared {what} would collide: {dupes}")
 
 
 def sync_audio(
-    audio_dir: Path, paths: list[str]
+    audio_dir: Path, names: dict[str, str]
 ) -> tuple[dict[str, str], int, list[str]]:
-    """Copy tracks missing from audio_dir (matched by stem).
+    """Copy tracks missing from audio_dir (matched by stem of their dest name).
 
     Returns:
         (stem -> filename in audio_dir, number copied, paths missing on disk)
     """
     audio_dir.mkdir(parents=True, exist_ok=True)
-    present = {_stem(f.name): f.name for f in audio_dir.iterdir() if f.is_file()}
+    present = {
+        _stem(f.name): f.name
+        for f in audio_dir.iterdir()
+        if f.is_file() and not f.name.startswith(".syncthing.")
+    }
     copied, missing = 0, []
-    for path in dict.fromkeys(paths):
-        if _stem(path) in present:
+    for path, name in names.items():
+        if _stem(name) in present:
             continue
         if not os.path.exists(path):
             missing.append(path)
             continue
-        shutil.copy2(path, audio_dir / Path(path).name)
-        present[_stem(path)] = Path(path).name
+        _publish(audio_dir / name, lambda tmp, src=path: shutil.copy2(src, tmp))
+        present[_stem(name)] = name
         copied += 1
     return present, copied, missing
 
 
 def _write_playlist(
-    folder: Path, audio_dir: str, pl: SharedPlaylist, present: dict[str, str]
+    folder: Path, audio_dir: str, pl: SharedPlaylist, files: list[str]
 ) -> dict[str, Any]:
-    files = [present[_stem(p)] for p in pl.paths if _stem(p) in present]
-    path = folder / f"{pl.name}.m3u8"
-    _write_atomic(path, build_m3u8(pl.name, audio_dir, files))
+    path = _inside(folder, folder / f"{safe_name(pl.name)}.m3u8")
+    text = build_m3u8(pl.name, audio_dir, files)
+    _publish(path, lambda tmp: tmp.write_text(text, encoding="utf-8"))
     return {"name": pl.name, "path": str(path), "tracks": len(files)}
 
 
-def export_share(playlist_id: int, cfg: Config) -> dict[str, Any]:
-    """Copy new audio into the shared folder and rewrite every M3U8.
+def _present_files(
+    pl: SharedPlaylist, names: dict[str, str], present: dict[str, str]
+) -> list[str]:
+    """Files actually in the audio dir for pl (an older .opus beats the .mp3 name)."""
+    stems = [_stem(names[p]) for p in pl.paths]
+    return [present[s] for s in stems if s in present]
 
-    Raises:
-        LookupError: Playlist not found
-        ValueError: Sharing not configured for this playlist
-        OSError: Shared folder unreadable or unwritable
-    """
+
+@contextmanager
+def _export_lock(folder: Path) -> Iterator[None]:
+    """Serialize exports into one folder across threads and processes."""
+    digest = hashlib.sha1(str(folder.resolve()).encode()).hexdigest()[:12]
+    lock_path = Path(tempfile.gettempdir()) / f"music-minion-share-{digest}.lock"
+    with open(lock_path, "w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def _require_folder(playlist_id: int, cfg: Config) -> Path:
     if not cfg.share.folder or playlist_id not in cfg.share.playlist_ids:
         raise ValueError(
             f"Playlist {playlist_id} isn't shared; add it to [share] playlist_ids "
@@ -164,19 +251,22 @@ def export_share(playlist_id: int, cfg: Config) -> dict[str, Any]:
     folder = Path(cfg.share.folder)
     if not folder.is_dir():
         raise OSError(f"Shared folder {folder} doesn't exist (is it mounted?)")
+    return folder
+
+
+def _run_export(folder: Path, playlist_id: int) -> dict[str, Any]:
     source, children, skipped = load_share(playlist_id)
-    all_paths = list(source.paths) + [p for c in children for p in c.paths]
-    present, copied, missing = sync_audio(folder / source.name, all_paths)
+    playlists = [source, *children]
+    _reject_duplicates([safe_name(pl.name) for pl in playlists], "playlist files")
+    audio_dir = safe_name(source.name)
+    names = dest_names([p for pl in playlists for p in pl.paths])
+    present, copied, missing = sync_audio(_inside(folder, folder / audio_dir), names)
     written = [
-        _write_playlist(folder, source.name, pl, present) for pl in [source, *children]
+        _write_playlist(folder, audio_dir, pl, _present_files(pl, names, present))
+        for pl in playlists
     ]
-    listed = {_stem(p) for p in all_paths}
+    listed = {_stem(n) for n in names.values()}
     orphans = sorted(f for s, f in present.items() if s not in listed)
-    logger.info(
-        f"share export: playlist {playlist_id} '{source.name}' -> {folder}: "
-        f"{copied} copied, {len(missing)} missing, {len(orphans)} orphans, "
-        f"playlists {[(w['name'], w['tracks']) for w in written]}"
-    )
     return {
         "playlist_id": playlist_id,
         "folder": str(folder),
@@ -186,6 +276,25 @@ def export_share(playlist_id: int, cfg: Config) -> dict[str, Any]:
         "orphans": orphans,
         "skipped": skipped,
     }
+
+
+def export_share(playlist_id: int, cfg: Config) -> dict[str, Any]:
+    """Copy new audio into the shared folder and rewrite every M3U8.
+
+    Raises:
+        LookupError: Playlist not found
+        ValueError: Sharing not configured, or names that would collide/escape
+        OSError: Shared folder unreadable or unwritable
+    """
+    folder = _require_folder(playlist_id, cfg)
+    with _export_lock(folder):
+        result = _run_export(folder, playlist_id)
+    logger.info(
+        f"share export: playlist {playlist_id} -> {folder}: {result['copied']} copied, "
+        f"{len(result['missing'])} missing, {len(result['orphans'])} orphans, "
+        f"playlists {[(w['name'], w['tracks']) for w in result['playlists']]}"
+    )
+    return result
 
 
 def share_targets(cfg: Config) -> list[int]:
