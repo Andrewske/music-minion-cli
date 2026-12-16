@@ -134,3 +134,35 @@ def test_export_share_missing_folder(library: dict, tmp_path: Path) -> None:
     cfg = Config(share=ShareConfig(str(tmp_path / "nope"), [library["src"]]))
     with pytest.raises(OSError, match="mounted"):
         export_share(library["src"], cfg)
+
+
+def test_resolve_share_target_by_id_and_name(library: dict) -> None:
+    from music_minion.domain.playlists.share_export import resolve_share_target
+
+    assert resolve_share_target(str(library["src"])) == library["src"]
+    assert resolve_share_target("Ours") == library["src"]
+    with pytest.raises(LookupError, match="No playlist named"):
+        resolve_share_target("Nope")
+
+
+def test_cli_share_exports_configured_playlists(
+    library: dict, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from music_minion import cli
+
+    monkeypatch.setattr("music_minion.core.config.load_config", lambda: library["cfg"])
+    assert cli.run_share(None) == 0
+    out = capsys.readouterr().out
+    assert "copied: 3" in out
+    assert "Hard.m3u8: 1 tracks" in out
+    assert "1 files no longer in any playlist (kept)" in out
+
+
+def test_cli_share_unknown_name_fails(
+    library: dict, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from music_minion import cli
+
+    monkeypatch.setattr("music_minion.core.config.load_config", lambda: library["cfg"])
+    assert cli.run_share("Nope") == 1
+    assert "No playlist named" in capsys.readouterr().out

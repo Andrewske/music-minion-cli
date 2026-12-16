@@ -60,6 +60,47 @@ def run_sc_likes_reconcile(apply: bool = False, force: bool = False) -> int:
     return 0 if report.complete else 1
 
 
+def _format_share_result(result: dict) -> list[str]:
+    """Human-readable lines for an export_share() result."""
+    lines = [
+        f"share: '{result['playlists'][0]['name']}' -> {result['folder']}",
+        f"  copied: {result['copied']}",
+        *(f"  {p['name']}.m3u8: {p['tracks']} tracks" for p in result["playlists"]),
+        *(f"  note: {s}" for s in result["skipped"]),
+        *(f"  missing file: {m}" for m in result["missing"]),
+    ]
+    if result["orphans"]:
+        lines.append(f"  {len(result['orphans'])} files no longer in any playlist (kept)")
+    return lines
+
+
+def run_share(target: str | None) -> int:
+    """Export shared playlists ([share] in config.toml) into the shared folder.
+
+    target: playlist id or exact name; None exports every configured playlist.
+    Returns 0 on success, 1 on any failure.
+    """
+    from music_minion.core.config import load_config
+    from music_minion.domain.playlists.share_export import (
+        export_share,
+        resolve_share_target,
+        share_targets,
+    )
+
+    cfg = load_config()
+    try:
+        ids = [resolve_share_target(target)] if target else share_targets(cfg)
+        if not ids:
+            print("share: no playlists configured under [share] in config.toml")
+            return 1
+        for playlist_id in ids:
+            print("\n".join(_format_share_result(export_share(playlist_id, cfg))))
+    except (LookupError, ValueError, OSError) as e:
+        print(f"share failed: {e}")
+        return 1
+    return 0
+
+
 def run_locate_opus(folder: str, apply: bool = False) -> int:
     """Run the locate-opus utility to match opus files to MP3 records.
 
@@ -279,6 +320,16 @@ def main() -> None:
         help="Override the empty-fetch and mass-delete guards (never an incomplete fetch)",
     )
 
+    share_parser = subparsers.add_parser(
+        "share",
+        help="Copy new audio + rewrite M3U8s for playlists under [share] in config.toml",
+    )
+    share_parser.add_argument(
+        "playlist",
+        nargs="?",
+        help="Playlist id or exact name (default: every configured playlist)",
+    )
+
     # Parse arguments
     args, unknown = parser.parse_known_args()
 
@@ -338,6 +389,9 @@ def main() -> None:
 
         elif args.subcommand == "sc-likes-reconcile":
             sys.exit(run_sc_likes_reconcile(apply=args.apply, force=args.force))
+
+        elif args.subcommand == "share":
+            sys.exit(run_share(args.playlist))
 
     # No subcommand - start interactive mode
     if args.dev:

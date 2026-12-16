@@ -191,3 +191,20 @@ def export_share(playlist_id: int, cfg: Config) -> dict[str, Any]:
 def share_targets(cfg: Config) -> list[int]:
     """Playlist ids that can be exported to the shared folder."""
     return list(cfg.share.playlist_ids) if cfg.share.folder else []
+
+
+def resolve_share_target(target: str) -> int:
+    """Playlist id from an id string or an exact playlist name.
+
+    Raises:
+        LookupError: No playlist with that name
+    """
+    if target.isdigit():
+        return int(target)
+    with get_db_connection() as conn:
+        row = conn.execute(
+            "SELECT id FROM playlists WHERE name = ?", (target,)
+        ).fetchone()
+    if not row:
+        raise LookupError(f"No playlist named {target!r}")
+    return row["id"]
